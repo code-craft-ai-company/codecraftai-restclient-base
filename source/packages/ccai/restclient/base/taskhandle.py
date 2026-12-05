@@ -18,7 +18,8 @@ from typing import TYPE_CHECKING, Callable, Optional
 import os
 import time
 
-from ccai.errors.exceptions import SemanticError
+from ccai.errors.exceptions import HttpOtherCodeError, SemanticError
+from ccai.errors.raising import format_http_error_message, raise_for_http_status
 
 # ---------------------------------------------------------------------------
 # Cross-repository type imports.
@@ -127,6 +128,13 @@ class TaskHandle(_ITaskHandleBase):
             reaches a terminal state or ``aspects.completion_timeout``
             elapses.
 
+            A poll that fails with a connection failure the caller's
+            aspects accept (see
+            :meth:`AspectsRest.allows_connection_exception`) counts as a
+            missed poll and is repeated at the next interval; every other
+            exception propagates.  The default aspects accept only
+            failures before the poll request was delivered.
+
             :param aspects: Behaviour controls.
 
             :returns: A :class:`TaskResult` describing the terminal
@@ -150,23 +158,32 @@ class TaskHandle(_ITaskHandleBase):
 
         rtnval: Optional[TaskResult] = None
         while True:
-            payload = self._fetch_status(aspects=aspects)
-            state = self._state_extractor(payload)
-            self._last_observed_state = state
+            poll_failure: Optional[BaseException] = None
+            try:
+                payload = self._fetch_status(aspects=aspects)
+            except Exception as exc:
+                # Only the connection failures the caller's aspects allow are
+                # treated as a missed poll; everything else bubbles.
+                if not aspects.allows_connection_exception(exc):
+                    raise
+                poll_failure = exc
+            else:
+                state = self._state_extractor(payload)
+                self._last_observed_state = state
 
-            if state in TERMINAL_STATES:
-                rtnval = self._assemble_result(state=state, payload=payload)
-                break
+                if state in TERMINAL_STATES:
+                    rtnval = self._assemble_result(state=state, payload=payload)
+                    break
 
             now = time.monotonic()
             if now >= deadline:
                 err_msg = (
                     "TaskHandle.wait timed out after {0}s for task "
                     "{1!r} (last observed state {2!r}).".format(
-                        timeout, self._task_id, state,
+                        timeout, self._task_id, self._last_observed_state,
                     )
                 )
-                raise TimeoutError(err_msg)
+                raise TimeoutError(err_msg) from poll_failure
 
             time.sleep(interval)
 
@@ -197,7 +214,7 @@ class TaskHandle(_ITaskHandleBase):
             )
             raise NotImplementedError(err_msg)
 
-        session = self._client._session
+        session = self._get_session(aspects=aspects)
         response = session.post(
             url=self._cancel_url, timeout=aspects.completion_timeout
         )
@@ -227,12 +244,42 @@ class TaskHandle(_ITaskHandleBase):
                 used as the per-request timeout.
 
             :returns: The parsed JSON payload.
+            :raises: The typed HTTP error (``ccai.errors``) when the status
+                endpoint answers with a non-2xx status.
         """
-        session = self._client._session
+        session = self._get_session(aspects=aspects)
         response = session.get(
             url=self._status_url, timeout=aspects.connection_timeout
         )
+
+        # An error answer from the status endpoint is not a task state; never
+        # read its body through the state extractor.
+        status_code = response.status_code
+        if status_code < 200 or status_code >= 300:
+            context = "TaskHandle status poll for task {0!r}".format(self._task_id)
+            errmsg = format_http_error_message(status_code, response.content, self._status_url, context=context)
+            raise_for_http_status(status_code, response.content, self._status_url, context=context)
+            raise HttpOtherCodeError(errmsg)
+
         rtnval = response.json()
+        return rtnval
+
+    def _get_session(self, *, aspects: "AspectsRest"):
+        """
+            Returns the session to poll and cancel with, resolved the way
+            :meth:`RestClientBase._get_session` resolves it: the session
+            supplied through ``aspects`` first, then the client's own
+            session, authenticating the client when it has none yet.
+
+            :param aspects: Behaviour controls.
+
+            :returns: The :class:`requests.Session` to use.
+        """
+        rtnval = aspects.session
+        if rtnval is None:
+            rtnval = self._client._session
+            if rtnval is None:
+                rtnval = self._client._get_session(aspects)
         return rtnval
 
     def _assemble_result(self, *, state: "TaskState", payload: dict) -> "TaskResult":

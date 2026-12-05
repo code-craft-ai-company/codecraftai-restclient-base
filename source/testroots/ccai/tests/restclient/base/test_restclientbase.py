@@ -319,7 +319,8 @@ def test_restclientbase_single_connected_call_retries_until_success():
         completion_interval=0,
         connection_timeout=0,
         inactivity_timeout=0,
-        retry_logging_interval=1
+        retry_logging_interval=1,
+        allowed_connection_exceptions=(RuntimeError,)
     )
     client = RestClientBase(
         host="example",
@@ -382,7 +383,8 @@ def test_restclientbase_call_until_connection_failure_returns_last_response():
         completion_timeout=1,
         completion_interval=0,
         connection_timeout=0,
-        inactivity_timeout=0
+        inactivity_timeout=0,
+        allowed_connection_exceptions=(RuntimeError,)
     )
     client = RestClientBase(
         host="example",

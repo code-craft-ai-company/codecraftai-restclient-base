@@ -13,7 +13,7 @@ __copyright__ = "Copyright 2025, Code Craft AI LLC"
 __credits__ = []
 
 
-from typing import Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional, Union
 
 import logging
 import os
@@ -26,11 +26,13 @@ from http import HTTPStatus
 
 from requests import Session, Response, Request
 
-from ccai.errors.exceptions import HttpForbiddenError
+from ccai.errors.exceptions import HttpForbiddenError, HttpOtherCodeError, HttpUnAuthorizedError, SemanticError
 from ccai.errors.raising import format_http_error_message, raise_for_http_status
 
 from ccai.credentials.basecredential import BaseCredential
 from ccai.credentials.basiccredential import BasicCredential
+
+from ccai.interfaces.schemaobject import SchemaObject
 
 from ccai.restclient.base.aspectsrest import (
     ActionPattern, AspectsRest, LoggingPattern, DEFAULT_REST_ASPECTS
@@ -45,13 +47,22 @@ class RestClientBase:
 
     AUTH_LEAF = ""
 
+    # Path prefix inserted between the host URL and every relative call leaf, for services whose
+    # OpenAPI 'servers' entry carries a path (for example '/api/v1').  Absolute leaves are not prefixed.
+    BASE_PATH = ""
+
     # This code is for use with REST clients that can be used in both a production and test environment.
     # we must be able to make calls with SSL certificate verification turned off as some test environments
     # utilized self signed certificates.  Allowing the client to make calls with verify turned off is not a bug
     # its a feature.
     VERIFY_CERTIFICATE = True
 
-    AUTHENTICATION_FAILURES = (HttpForbiddenError)
+    AUTHENTICATION_FAILURES = (HttpForbiddenError, HttpUnAuthorizedError)
+
+    # Response status codes that cause the client to discard its session, re-authenticate once and
+    # re-send the call.  A subclass MAY narrow this (for example to (401,) when the service also answers
+    # 403 for rate limiting, so a rate-limited call is not sent twice).
+    AUTHENTICATION_FAILURE_STATUSES = (HTTPStatus.UNAUTHORIZED, HTTPStatus.FORBIDDEN)
 
     def __init__(self, host: str, credential: BaseCredential, port: Optional[int] = None, scheme: Optional[str] = "https", headers: Optional[Dict[str, str]] = None, verify_certificate: Optional[bool] = None, aspects: AspectsRest = DEFAULT_REST_ASPECTS):
         """
@@ -162,41 +173,69 @@ class RestClientBase:
 
         return
 
-    def perform_call(self, *, leaf: str, method: str, params: Union[Dict[str, str], None], body: Union[Dict[str, str], None],
+    def perform_call(self, *, leaf: str, method: str, params: Union[Dict[str, str], None], body: Union[Dict[str, str], SchemaObject, None],
                      exp_status: Union[int, List[int]], headers: Optional[Dict[str, str]] = None,
-                     context_msg: Optional[str] = None, aspects: Union[AspectsRest, None]) -> Response:
+                     context_msg: Optional[str] = None, aspects: Union[AspectsRest, None],
+                     data: Optional[Any] = None, allow_redirects: bool = True, stream: bool = False) -> Response:
         """
             Perform a REST call using the specified execution aspects.
 
-            :param leaf: API leaf path.
+            :param leaf: API leaf path, or an absolute ``http(s)://`` URL for an operation served
+                         from another origin (for example an upload host).
             :param method: HTTP method name.
             :param params: Optional query parameters.
-            :param body: Optional request body.
+            :param body: Optional JSON request body.  A :class:`SchemaObject` is converted with
+                         ``to_dict()`` before it is sent.
             :param exp_status: Expected HTTP status codes.
             :param headers: Optional request headers.
             :param context_msg: Optional context message for logging.
             :param aspects: Aspects controlling call behavior.
+            :param data: Optional raw (non-JSON) request body such as ``bytes``, ``str`` or a binary
+                         file object, sent as-is.  Set the ``Content-Type`` through ``headers``.
+                         Mutually exclusive with ``body``.
+            :param allow_redirects: When ``False`` a redirect response (for example a 302 whose
+                                    ``Location`` is the download URL) is returned instead of followed.
+            :param stream: When ``True`` the response body is not read up front, so the caller can
+                           iterate it (for example a ``text/event-stream``).
 
             :returns: The :class:`Response` object for the call.
+            :raises: SemanticError when both ``body`` and ``data`` are given.
         """
         
         if aspects is None:
             aspects = self._aspects
+
+        if body is not None and data is not None:
+            errmsg = "RestClientBase.perform_call accepts a JSON 'body' or a raw 'data' payload, not both."
+            raise SemanticError(errmsg)
+
+        if isinstance(body, SchemaObject):
+            body = body.to_dict()
+
+        # Only the non-default send options are forwarded, so a subclass that overrides one of the
+        # _perform_* patterns with the original signature keeps working for ordinary JSON calls.
+        send_options = {}
+        if data is not None:
+            send_options["data"] = data
+        if not allow_redirects:
+            send_options["allow_redirects"] = False
+        if stream:
+            send_options["stream"] = True
 
         response: Response = None
 
         action_pattern = aspects.action_pattern
 
         if action_pattern == ActionPattern.SINGLE_CALL:
-            response = self._perform_single_call(leaf, method, params, body, exp_status, headers, context_msg, aspects)
+            response = self._perform_single_call(leaf, method, params, body, exp_status, headers, context_msg, aspects, **send_options)
         elif action_pattern == ActionPattern.SINGLE_CONNECTED_CALL:
-            response = self._perform_single_connected_call(leaf, method, params, body, exp_status, headers, context_msg, aspects)
+            response = self._perform_single_connected_call(leaf, method, params, body, exp_status, headers, context_msg, aspects, **send_options)
         elif action_pattern == ActionPattern.DO_UNTIL_CONNECTION_FAILURE:
-            response = self._perform_call_until_connection_failure(leaf, method, params, body, exp_status, headers, context_msg, aspects)
+            response = self._perform_call_until_connection_failure(leaf, method, params, body, exp_status, headers, context_msg, aspects, **send_options)
         elif action_pattern == ActionPattern.DO_UNTIL_SUCCESS:
-            response = self._perform_call_until_success(leaf, method, params, body, exp_status, headers, context_msg, aspects)
+            response = self._perform_call_until_success(leaf, method, params, body, exp_status, headers, context_msg, aspects, **send_options)
         elif action_pattern == ActionPattern.DO_WHILE_SUCCESS:
-            response = self._perform_call_while_success(leaf, method, params, body, exp_status, headers, context_msg, aspects)
+            response = self._perform_call_while_success(leaf, method, params, body, exp_status, headers, context_msg, aspects, **send_options)
         else:
             errmsg = f"Unsupported action pattern '{action_pattern}'"
             raise RuntimeError(errmsg)
@@ -208,12 +247,16 @@ class RestClientBase:
         """
             Compose the full request URL for an API leaf.
 
-            :param leaf: API path segment to append to the host URL.
+            :param leaf: API path segment to append to the host URL (after :data:`BASE_PATH`), or an
+                         absolute ``http(s)://`` URL, which is used unchanged.
 
             :returns: Fully qualified URL for the call.
         """
 
-        call_url = f"{self._host_url}{leaf}"
+        if leaf.startswith("https://") or leaf.startswith("http://"):
+            call_url = leaf
+        else:
+            call_url = f"{self._host_url}{self.BASE_PATH}{leaf}"
 
         return call_url
 
@@ -240,13 +283,131 @@ class RestClientBase:
         return session
 
 
+    def _is_connection_failure(self, exc: BaseException, aspects: AspectsRest) -> bool:
+        """
+            Decides whether an exception raised while sending a call is a connection failure that the
+            caller's aspects allow the call pattern to handle (see :meth:`AspectsRest.allows_connection_exception`).
+            The decision belongs to the aspects; the default aspects accept only failures before the
+            request was delivered, so a delivered request is never re-sent by default.
+
+            :param exc: The exception raised by the attempt.
+            :param aspects: The aspects of the call.
+
+            :returns: ``True`` when the aspects accept ``exc`` as a connection failure.
+        """
+        rtnval = aspects.allows_connection_exception(exc)
+        return rtnval
+
+
+    def _may_reauthenticate(self, aspects: AspectsRest, auth_retry: bool) -> bool:
+        """
+            Decides whether an authentication failure may be answered by discarding the session,
+            authenticating again and re-sending the call: the aspects allow it (``aspects.reauthenticate``)
+            and the call has not been re-sent for that reason already.
+
+            :param aspects: The aspects of the call.
+            :param auth_retry: Whether the call has already been re-sent after re-authenticating.
+
+            :returns: ``True`` when the call may be re-sent after re-authenticating.
+        """
+        rtnval = bool(aspects.reauthenticate) and not auth_retry
+        return rtnval
+
+
+    def _raise_for_unexpected_status(self, resp: Response, call_url: str, context_msg: Union[str, None],
+                                     logger: logging.Logger):
+        """
+            Logs and raises the error for a response whose status is not one of the expected codes.
+
+            :param resp: The response with the unexpected status.
+            :param call_url: The URL of the call.
+            :param context_msg: Context message for error reporting.
+            :param logger: The logger to report the error on.
+
+            :raises: The typed HTTP error for a status of 300 or above, otherwise
+                     :class:`HttpOtherCodeError` (an unexpected status below 300 is never a success).
+        """
+        found_status = resp.status_code
+        resp_content = resp.content
+
+        errmsg = format_http_error_message(found_status, resp_content, call_url, context=context_msg)
+        logger.error(errmsg)
+
+        raise_for_http_status(found_status, resp_content, call_url, context=context_msg)
+
+        # raise_for_http_status only raises for codes of 300 and above.
+        raise HttpOtherCodeError(errmsg)
+
+
+    def _send_call(self, session: Session, *, method: str, call_url: str, params: Union[Dict[str, str], None],
+                   body: Union[Dict[str, str], None], headers: Union[Dict[str, str], None], send_timeouts: tuple,
+                   data: Optional[Any] = None, allow_redirects: bool = True, stream: bool = False) -> Response:
+        """
+            Prepares a request on the session and sends it.
+
+            :param session: The session to send on.
+            :param method: HTTP method to invoke.
+            :param call_url: The fully qualified URL.
+            :param params: Query parameters for the request.
+            :param body: JSON request body.
+            :param headers: Optional HTTP headers.
+            :param send_timeouts: The ``(connect, read)`` timeouts.
+            :param data: Raw request body.
+            :param allow_redirects: Whether redirects are followed.
+            :param stream: Whether the response body is streamed.
+
+            :returns: The :class:`Response` object from the request.
+        """
+        req = Request(method=method, url=call_url, headers=headers, params=params, json=body, data=data)
+        prepared_req = session.prepare_request(req)
+
+        # Only pass the non-default send options so transports with a narrower send() keep working.
+        send_kwargs = {
+            "timeout": send_timeouts,
+            "verify": self._verify_certificate,
+        }
+        if not allow_redirects:
+            send_kwargs["allow_redirects"] = False
+        if stream:
+            send_kwargs["stream"] = True
+
+        rtnval: Response = session.send(prepared_req, **send_kwargs)
+        return rtnval
+
+
+    def _should_reauthenticate(self, resp: Response, exp_list: List[int], aspects: AspectsRest, auth_retry: bool) -> bool:
+        """
+            Decides whether a response means the client's session has expired, so that the session is
+            discarded and the call is re-sent once after re-authenticating.
+
+            :param resp: The response received.
+            :param exp_list: The expected status codes; an expected status never triggers re-authentication.
+            :param aspects: The aspects of the call; ``aspects.reauthenticate`` must allow it, and a
+                            session supplied through the aspects is not the client's to replace.
+            :param auth_retry: Whether the call has already been re-sent after re-authenticating.
+
+            :returns: ``True`` when the session should be discarded and the call re-sent.
+        """
+        rtnval = False
+
+        if self._may_reauthenticate(aspects, auth_retry) and aspects.session is None:
+            found_status = resp.status_code
+            if found_status in self.AUTHENTICATION_FAILURE_STATUSES and found_status not in exp_list:
+                rtnval = True
+
+        return rtnval
+
+
     def _perform_single_call(self, leaf: str, method: str, params: Union[Dict[str, str], None], body: Union[Dict[str, str], None],
                              exp_status: Union[int, List[int]], headers: Union[Dict[str, str], None],
-                             context_msg: Union[str, None], aspects: AspectsRest) -> Response:
+                             context_msg: Union[str, None], aspects: AspectsRest, *, data: Optional[Any] = None,
+                             allow_redirects: bool = True, stream: bool = False) -> Response:
         """
             Performs a REST call using a newly authenticated session. Only a single attempt to make the call and provide
-            the calling code with the result is made.  If the call does not succeed due to authentication failure this could
-            be due to a credential timeout.  Make a single attempt to reauthenticate and then remake the call.
+            the calling code with the result is made.  If the call does not succeed due to authentication failure (an
+            authentication error while sending, or a response status in :data:`AUTHENTICATION_FAILURE_STATUSES`) this
+            could be due to a credential timeout.  Make a single attempt to reauthenticate and then remake the call,
+            when ``aspects.reauthenticate`` allows it.  Any exception raised while sending propagates.
 
             :param leaf: API leaf path for the request.
             :param method: HTTP method to invoke.
@@ -256,6 +417,9 @@ class RestClientBase:
             :param headers: Optional HTTP headers.
             :param context_msg: Context message for error reporting.
             :param aspects: Aspects controlling execution behaviour.
+            :param data: Raw request body.
+            :param allow_redirects: Whether redirects are followed.
+            :param stream: Whether the response body is streamed.
 
             :returns: The :class:`Response` object from the request.
         """
@@ -280,41 +444,45 @@ class RestClientBase:
             try:
                 session: Session = self._get_session(aspects)
 
-                
-                req = Request(method=method, url=call_url, headers=headers, params=params, json=body)
-                prepared_req = session.prepare_request(req)
-                
-                resp :Response = session.send(prepared_req, timeout=send_timeouts, verify=self._verify_certificate)
+                resp: Response = self._send_call(session, method=method, call_url=call_url, params=params, body=body,
+                                                 headers=headers, send_timeouts=send_timeouts, data=data,
+                                                 allow_redirects=allow_redirects, stream=stream)
 
-            except self.AUTHENTICATION_FAILURES as autherr:
-                if not auth_retry:
+            except self.AUTHENTICATION_FAILURES:
+                if self._may_reauthenticate(aspects, auth_retry):
                     auth_retry = True
                     self._session = None
-                else:
-                    raise # we only make a single attempt to authenticate, bubble any additional failures
+                    continue
+                raise # we only make a single attempt to authenticate, bubble any additional failures
 
             else:
+                if self._should_reauthenticate(resp, exp_status, aspects, auth_retry):
+                    auth_retry = True
+                    self._session = None
+                    continue
                 break
 
         found_status = resp.status_code
         if found_status not in exp_status:
-            resp_content = resp.content
-
-            errmsg = format_http_error_message(found_status, resp_content, call_url, context=context_msg)
-            logger.error(errmsg)
-
-            raise_for_http_status(found_status, resp_content, call_url, context=context_msg)
+            self._raise_for_unexpected_status(resp, call_url, context_msg, logger)
 
         return resp
     
 
     def _perform_single_connected_call(self, leaf: str, method: str, params: Union[Dict[str, str], None], body: Union[Dict[str, str], None],
                                        exp_status: Union[int, List[int]], headers: Union[Dict[str, str], None],
-                                       context_msg: Union[str, None], aspects: AspectsRest) -> Response:
+                                       context_msg: Union[str, None], aspects: AspectsRest, *, data: Optional[Any] = None,
+                                       allow_redirects: bool = True, stream: bool = False) -> Response:
         """
             Perform a single call using an existing connection.  This call will utilize aspect parameter such as connection timeout in its attempt
             to connect and only gives up if a constraint is exceeded.  Once it make a connection it makes a single attempt to perform the call on
             the API and if the call fails, it does not retry.
+
+            Only the connection failures the caller's aspects allow are retried (see
+            :meth:`AspectsRest.allows_connection_exception`); every other exception propagates.  The default
+            aspects allow only failures before the request was delivered, so by default a read timeout or a
+            connection reset after sending propagates and a delivered request (for example a POST) is never
+            sent twice.
 
             :param leaf: API leaf path to call.
             :param method: HTTP method to use.
@@ -324,6 +492,9 @@ class RestClientBase:
             :param headers: Optional HTTP headers.
             :param context_msg: Context message for error reporting.
             :param aspects: REST aspects controlling the call.
+            :param data: Raw request body.
+            :param allow_redirects: Whether redirects are followed.
+            :param stream: Whether the response body is streamed.
 
             :returns: Response returned from the request.
         """
@@ -344,6 +515,11 @@ class RestClientBase:
         allowed_connection_exceptions: List[BaseException] = aspects.allowed_connection_exceptions
         must_connect: bool = aspects.must_connect
 
+        if isinstance(exp_status, int):
+            exp_list = [exp_status]
+        else:
+            exp_list = exp_status
+
         # Attempt to establish a connection and make a single call.  We will
         # retry connecting until either a connection is made or the completion
         # timeout is exceeded.  Once connected, the call is executed only once.
@@ -355,23 +531,21 @@ class RestClientBase:
             try:
                 session: Session = self._get_session(aspects)
 
-                req = Request(method=method, url=call_url, headers=headers,
-                             params=params, json=body)
-                prepared_req = session.prepare_request(req)
+                resp: Response = self._send_call(session, method=method, call_url=call_url, params=params, body=body,
+                                                 headers=headers, send_timeouts=send_timeouts, data=data,
+                                                 allow_redirects=allow_redirects, stream=stream)
 
-                resp: Response = session.send(
-                    prepared_req, timeout=send_timeouts,
-                    verify=self._verify_certificate
-                )
-
-            except self.AUTHENTICATION_FAILURES:
-                if not auth_retry:
+            except Exception as exc:
+                if isinstance(exc, self.AUTHENTICATION_FAILURES) and self._may_reauthenticate(aspects, auth_retry):
                     auth_retry = True
                     self._session = None
                     continue
-                raise
-            except Exception as exc:  # Connection failure
-                if attempt % retry_logging_interval == 0:
+
+                if not self._is_connection_failure(exc, aspects):
+                    # The caller's aspects do not allow re-sending after this failure: let it bubble.
+                    raise
+
+                if retry_logging_interval > 0 and attempt % retry_logging_interval == 0:
                     dbg_msg = (
                         f"Connection attempt {attempt + 1} failed: {exc}"
                     )
@@ -387,33 +561,29 @@ class RestClientBase:
                 continue
 
             else:
+                if self._should_reauthenticate(resp, exp_list, aspects, auth_retry):
+                    auth_retry = True
+                    self._session = None
+                    continue
                 break
 
         found_status = resp.status_code
-        if isinstance(exp_status, int):
-            exp_list = [exp_status]
-        else:
-            exp_list = exp_status
-
         if found_status not in exp_list:
-            resp_content = resp.content
-            errmsg = format_http_error_message(
-                found_status, resp_content, call_url, context=context_msg
-            )
-            logger.error(errmsg)
-            raise_for_http_status(
-                found_status, resp_content, call_url, context=context_msg
-            )
+            self._raise_for_unexpected_status(resp, call_url, context_msg, logger)
 
         return resp
     
 
     def _perform_call_until_connection_failure(self, leaf: str, method: str, params: Union[Dict[str, str], None], body: Union[Dict[str, str], None],
                                                exp_status: Union[int, List[int]], headers: Union[Dict[str, str], None],
-                                               context_msg: Union[str, None], aspects: AspectsRest) -> Response:
+                                               context_msg: Union[str, None], aspects: AspectsRest, *, data: Optional[Any] = None,
+                                               allow_redirects: bool = True, stream: bool = False) -> Response:
         """
             Perform repeated calls until the connection fails by exceeding a constraint or until a completion timeout is reached.  If there is no connection
             failure prior to the completion timeout.  It will raise a TimeoutError
+
+            A connection failure is an exception the caller's aspects accept (see
+            :meth:`AspectsRest.allows_connection_exception`); every other exception propagates.
 
             :returns: The last response obtained before failure.
         """
@@ -445,25 +615,22 @@ class RestClientBase:
             try:
                 session: Session = self._get_session(aspects)
 
-                req = Request(method=method, url=call_url, headers=headers,
-                             params=params, json=body)
-                prepared_req = session.prepare_request(req)
-
-                resp: Response = session.send(
-                    prepared_req, timeout=send_timeouts,
-                    verify=self._verify_certificate
-                )
+                resp: Response = self._send_call(session, method=method, call_url=call_url, params=params, body=body,
+                                                 headers=headers, send_timeouts=send_timeouts, data=data,
+                                                 allow_redirects=allow_redirects, stream=stream)
                 last_resp = resp
 
-            except self.AUTHENTICATION_FAILURES:
-                if not auth_retry:
+            except Exception as exc:
+                if isinstance(exc, self.AUTHENTICATION_FAILURES) and self._may_reauthenticate(aspects, auth_retry):
                     auth_retry = True
                     self._session = None
                     continue
-                break
-            except Exception as exc:
-                # Any exception is treated as a connection failure
-                if attempt % retry_logging_interval == 0:
+
+                if not self._is_connection_failure(exc, aspects):
+                    # Only the connection failures the caller's aspects allow end the loop quietly.
+                    raise
+
+                if retry_logging_interval > 0 and attempt % retry_logging_interval == 0:
                     dbg_msg = (
                         f"Connection failure after {attempt + 1} attempts: {exc}"
                     )
@@ -483,9 +650,15 @@ class RestClientBase:
 
     def _perform_call_until_success(self, leaf: str, method: str, params: Union[Dict[str, str], None], body: Union[Dict[str, str], None],
                                     exp_status: Union[int, List[int]], headers: Union[Dict[str, str], None],
-                                    context_msg: Union[str, None], aspects: AspectsRest) -> Response:
+                                    context_msg: Union[str, None], aspects: AspectsRest, *, data: Optional[Any] = None,
+                                    allow_redirects: bool = True, stream: bool = False) -> Response:
         """
             Perform repeated calls until one succeeds.
+
+            A call is re-sent after a status listed in ``aspects.allowed_error_codes`` or after a connection
+            failure the caller's aspects accept (see :meth:`AspectsRest.allows_connection_exception`), until
+            ``aspects.completion_timeout`` elapses.  With ``aspects.must_connect`` a connection failure is
+            raised instead.  Every other exception propagates.
 
             :returns: The successful response object.
         """
@@ -515,28 +688,22 @@ class RestClientBase:
             try:
                 session: Session = self._get_session(aspects)
 
-                req = Request(method=method, url=call_url, headers=headers,
-                             params=params, json=body)
-                prepared_req = session.prepare_request(req)
+                resp: Response = self._send_call(session, method=method, call_url=call_url, params=params, body=body,
+                                                 headers=headers, send_timeouts=send_timeouts, data=data,
+                                                 allow_redirects=allow_redirects, stream=stream)
 
-                resp: Response = session.send(
-                    prepared_req, timeout=send_timeouts,
-                    verify=self._verify_certificate
-                )
-
-            except self.AUTHENTICATION_FAILURES:
-                if not auth_retry:
+            except Exception as exc:
+                if isinstance(exc, self.AUTHENTICATION_FAILURES) and self._may_reauthenticate(aspects, auth_retry):
                     auth_retry = True
                     self._session = None
                     continue
-                if must_connect:
+
+                if must_connect or not self._is_connection_failure(exc, aspects):
+                    # Only the connection failures the caller's aspects allow are re-sent.
                     raise
+
                 resp = None
-            except Exception as exc:
-                if must_connect:
-                    raise
-                resp = None
-                if attempt % retry_logging_interval == 0:
+                if retry_logging_interval > 0 and attempt % retry_logging_interval == 0:
                     logger.debug(
                         f"Call attempt {attempt + 1} failed: {exc}"
                     )
@@ -551,17 +718,15 @@ class RestClientBase:
                 if found_status in exp_list:
                     return resp
 
+                if self._should_reauthenticate(resp, exp_list, aspects, auth_retry):
+                    auth_retry = True
+                    self._session = None
+                    continue
+
                 if allowed_error_codes and found_status in allowed_error_codes:
                     resp = None
                 else:
-                    resp_content = resp.content
-                    errmsg = format_http_error_message(
-                        found_status, resp_content, call_url, context=context_msg
-                    )
-                    logger.error(errmsg)
-                    raise_for_http_status(
-                        found_status, resp_content, call_url, context=context_msg
-                    )
+                    self._raise_for_unexpected_status(resp, call_url, context_msg, logger)
 
             if time.time() - start_time >= completion_timeout:
                 raise TimeoutError(
@@ -575,9 +740,14 @@ class RestClientBase:
 
     def _perform_call_while_success(self, leaf: str, method: str, params: Union[Dict[str, str], None], body: Union[Dict[str, str], None],
                                     exp_status: Union[int, List[int]], headers: Union[Dict[str, str], None],
-                                    context_msg: Union[str, None], aspects: AspectsRest) -> Response:
+                                    context_msg: Union[str, None], aspects: AspectsRest, *, data: Optional[Any] = None,
+                                    allow_redirects: bool = True, stream: bool = False) -> Response:
         """
             Continue performing calls while each one succeeds.
+
+            The loop ends quietly on a status listed in ``aspects.allowed_error_codes`` or on a connection
+            failure the caller's aspects accept (see :meth:`AspectsRest.allows_connection_exception`).  With
+            ``aspects.must_connect`` a connection failure is raised instead.  Every other exception propagates.
 
             :returns: The last response object received.
         """
@@ -609,50 +779,43 @@ class RestClientBase:
             try:
                 session: Session = self._get_session(aspects)
 
-                req = Request(method=method, url=call_url, headers=headers,
-                             params=params, json=body)
-                prepared_req = session.prepare_request(req)
+                resp: Response = self._send_call(session, method=method, call_url=call_url, params=params, body=body,
+                                                 headers=headers, send_timeouts=send_timeouts, data=data,
+                                                 allow_redirects=allow_redirects, stream=stream)
 
-                resp: Response = session.send(
-                    prepared_req, timeout=send_timeouts,
-                    verify=self._verify_certificate
-                )
-
-            except self.AUTHENTICATION_FAILURES:
-                if not auth_retry:
+            except Exception as exc:
+                if isinstance(exc, self.AUTHENTICATION_FAILURES) and self._may_reauthenticate(aspects, auth_retry):
                     auth_retry = True
                     self._session = None
                     continue
-                if must_connect:
+
+                if must_connect or not self._is_connection_failure(exc, aspects):
+                    # Only the connection failures the caller's aspects allow end the loop quietly.
                     raise
-                break
-            except Exception as exc:
-                if must_connect:
-                    raise
-                if attempt % retry_logging_interval == 0:
+
+                if retry_logging_interval > 0 and attempt % retry_logging_interval == 0:
                     logger.debug(
                         f"Call failed after {attempt + 1} attempts: {exc}"
                     )
                 break
             else:
-                last_resp = resp
                 found_status = resp.status_code
                 if isinstance(exp_status, int):
                     exp_list = [exp_status]
                 else:
                     exp_list = exp_status
 
+                if self._should_reauthenticate(resp, exp_list, aspects, auth_retry):
+                    auth_retry = True
+                    self._session = None
+                    continue
+
+                last_resp = resp
+
                 if found_status not in exp_list:
                     if allowed_error_codes and found_status in allowed_error_codes:
                         break
-                    resp_content = resp.content
-                    errmsg = format_http_error_message(
-                        found_status, resp_content, call_url, context=context_msg
-                    )
-                    logger.error(errmsg)
-                    raise_for_http_status(
-                        found_status, resp_content, call_url, context=context_msg
-                    )
+                    self._raise_for_unexpected_status(resp, call_url, context_msg, logger)
 
             if time.time() - start_time >= completion_timeout:
                 raise TimeoutError(
@@ -663,4 +826,3 @@ class RestClientBase:
             attempt += 1
 
         return last_resp
-    

@@ -21,6 +21,8 @@ from typing import Callable, List, Optional
 
 import time
 
+import requests
+
 from enum import IntEnum
 from unittest.mock import patch
 
@@ -29,11 +31,12 @@ from ccai import testbase
 from ccai.testbase.properties import given
 from ccai.testbase.properties import strategies as st
 
-from ccai.errors.exceptions import SemanticError
+from ccai.errors.exceptions import HttpInternalServerError, SemanticError
 
 from ccai.interfaces.itaskhandle import TaskState as CanonicalTaskState
 
 from ccai.restclient.base.aspectsrest import AspectsRest
+from ccai.restclient.base.restclientbase import RestClientBase
 from ccai.restclient.base.taskhandle import (
     TERMINAL_STATES,
     TaskHandle,
@@ -432,4 +435,88 @@ def test_is_done_matches_terminal_set_after_wait(running_then_terminal: List[Tas
 
     assert (handle.is_done()
             == (handle._last_observed_state in TERMINAL_STATES))
+    return
+
+
+# -------------------------------------------------------------------------
+# MYT-779: session resolution and status checking
+# -------------------------------------------------------------------------
+
+class _CredentialStub:
+    def __init__(self, username: str = "user", password: str = "pass"):
+        self.username = username
+        self.password = password
+        return
+
+
+def test_myt779_taskhandle_uses_aspects_session_on_fresh_client():
+    client = RestClientBase(host="api.example.test", credential=_CredentialStub(), scheme="https")
+    session = FakeSession([(200, {"state": TaskState.SUCCEEDED.value}, {}), (202, None, {})])
+    aspects = AspectsRest(session=session, completion_interval=0.01, completion_timeout=2)
+
+    handle = TaskHandle(task_id="t-1", client=client, status_url=STATUS_URL,
+                        cancel_url=CANCEL_URL, state_extractor=_state_extractor)
+    result = handle.wait(aspects=aspects)
+
+    testbase.assert_equal(result.state, TaskState.SUCCEEDED)
+    testbase.assert_equal(len(session.calls), 1)
+
+    handle._last_observed_state = TaskState.RUNNING
+    handle.cancel(aspects=aspects)
+    testbase.assert_equal(session.last_call.method, "POST")
+    testbase.assert_equal(session.last_call.url, CANCEL_URL)
+    return
+
+
+def test_myt779_taskhandle_status_error_is_not_read_as_a_task_state():
+    session = FakeSession([(500, {"state": TaskState.SUCCEEDED.value, "message": "boom"}, {})])
+    handle = _make_handle(session, task_id="t-2")
+    aspects = AspectsRest(completion_interval=0.01, completion_timeout=2)
+
+    with testbase.raises(HttpInternalServerError):
+        handle.wait(aspects=aspects)
+
+    testbase.assert_equal(handle.is_done(), False)
+    return
+
+
+# -------------------------------------------------------------------------
+# D31: poll failures are handled only as the caller's aspects allow
+# -------------------------------------------------------------------------
+
+def test_d31_taskhandle_wait_repeats_a_poll_that_failed_to_connect():
+    session = FakeSession([
+        requests.exceptions.ConnectTimeout("connect timed out"),
+        (200, {"state": TaskState.SUCCEEDED.value}, {}),
+    ])
+    handle = _make_handle(session)
+    aspects = AspectsRest(completion_interval=0.01, completion_timeout=2)
+
+    result = handle.wait(aspects=aspects)
+
+    testbase.assert_equal(result.state, TaskState.SUCCEEDED)
+    testbase.assert_equal(len(session.calls), 2)
+    return
+
+
+def test_d31_taskhandle_wait_propagates_poll_failures_the_aspects_do_not_allow():
+    session = FakeSession([
+        requests.exceptions.ReadTimeout("read timed out"),
+        (200, {"state": TaskState.SUCCEEDED.value}, {}),
+    ])
+    handle = _make_handle(session)
+
+    with testbase.raises(requests.exceptions.ReadTimeout):
+        handle.wait(aspects=AspectsRest(completion_interval=0.01, completion_timeout=2))
+    testbase.assert_equal(len(session.calls), 1)
+
+    # Widened by the caller: the read timeout becomes a missed poll.
+    session = FakeSession([
+        requests.exceptions.ReadTimeout("read timed out"),
+        (200, {"state": TaskState.SUCCEEDED.value}, {}),
+    ])
+    handle = _make_handle(session)
+    aspects = AspectsRest(completion_interval=0.01, completion_timeout=2,
+                          allowed_connection_exceptions=(requests.exceptions.ReadTimeout,))
+    testbase.assert_equal(handle.wait(aspects=aspects).state, TaskState.SUCCEEDED)
     return
