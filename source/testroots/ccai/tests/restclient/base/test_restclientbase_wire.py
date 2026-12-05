@@ -254,13 +254,12 @@ def test_perform_call_maps_422_to_unprocessable_content_with_validation_body():
 
 
 def test_perform_call_maps_403_rate_limit_to_forbidden():
-    # A 403 makes the client re-authenticate once (MYT-436), so the client
-    # re-authenticates onto a second fake transport rather than the network;
-    # the 403 that persists after the fresh login is the one mapped.
+    # A 403 is not an expired login (D36): it is mapped at once, the client
+    # does not re-authenticate and the call is sent exactly once.
     rate_limit_body = {"message": "API rate limit exceeded for 203.0.113.7."}
     rate_limit_headers = {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "1700000000"}
     session = FakeSession([(403, rate_limit_body, rate_limit_headers)])
-    fresh = FakeSession([(403, rate_limit_body, rate_limit_headers)])
+    fresh = FakeSession([(200, {"ok": True}, {})])
     client = _ReauthenticatingClient(host=HOST, credential=_CredentialStub(), scheme="https")
     client._session = session
     client.replacement_session = fresh
@@ -273,7 +272,9 @@ def test_perform_call_maps_403_rate_limit_to_forbidden():
 
     testbase.assert_equal(error is not None, True)
     testbase.assert_equal("API rate limit exceeded" in str(error), True)
-    testbase.assert_equal(client.auth_calls, 1)
+    testbase.assert_equal(client.auth_calls, 0)
+    testbase.assert_equal(len(session.calls), 1)
+    testbase.assert_equal(len(fresh.calls), 0)
     return
 
 
@@ -288,13 +289,23 @@ def _fast_aspects(**kwargs) -> AspectsRest:
 
 
 # -------------------------------------------------------------------------
-# MYT-436: a 401/403 *response* re-authenticates once and re-sends the call
+# MYT-436 / D36: a 401 *response* re-authenticates once and re-sends the
+# call; a 403 does so only for a subclass that lists it
 # -------------------------------------------------------------------------
 
-def _reauth_on_status(status: int, aspects: Optional[AspectsRest] = None):
+class _ForbiddenMeansExpiredClient(_ReauthenticatingClient):
+    """
+        Client for a service that answers 403 for an expired session, so it
+        widens the statuses that re-authenticate.
+    """
+
+    AUTHENTICATION_FAILURE_STATUSES = (HTTPStatus.UNAUTHORIZED, HTTPStatus.FORBIDDEN)
+
+
+def _reauth_on_status(status: int, aspects: Optional[AspectsRest] = None, client_type: type = _ReauthenticatingClient):
     expired = FakeSession([(status, {"message": "session expired"}, {})])
     fresh = FakeSession([(200, {"ok": True}, {})])
-    client = _ReauthenticatingClient(host=HOST, credential=_CredentialStub(), scheme="https")
+    client = client_type(host=HOST, credential=_CredentialStub(), scheme="https")
     client._session = expired
     client.replacement_session = fresh
 
@@ -308,12 +319,45 @@ def _reauth_on_status(status: int, aspects: Optional[AspectsRest] = None):
 
 
 def test_myt436_single_call_reauthenticates_after_403_response():
-    _reauth_on_status(HTTPStatus.FORBIDDEN)
+    # D36: 403 is no longer in the default statuses; a subclass that widens
+    # AUTHENTICATION_FAILURE_STATUSES keeps the re-authentication.
+    _reauth_on_status(HTTPStatus.FORBIDDEN, client_type=_ForbiddenMeansExpiredClient)
     return
 
 
 def test_myt436_single_call_reauthenticates_after_401_response():
     _reauth_on_status(HTTPStatus.UNAUTHORIZED)
+    return
+
+
+def test_d36_default_authentication_failure_statuses_is_401_only():
+    testbase.assert_equal(tuple(RestClientBase.AUTHENTICATION_FAILURE_STATUSES), (HTTPStatus.UNAUTHORIZED,))
+    return
+
+
+def test_d36_403_response_is_not_reauthenticated_or_resent_in_any_pattern():
+    # A POST answered 403 must reach the service exactly once, whichever
+    # status-checking pattern the caller's aspects select.
+    patterns = (
+        ActionPattern.SINGLE_CALL,
+        ActionPattern.SINGLE_CONNECTED_CALL,
+        ActionPattern.DO_UNTIL_SUCCESS,
+        ActionPattern.DO_WHILE_SUCCESS,
+    )
+    for pattern in patterns:
+        session = FakeSession([(403, {"message": "forbidden"}, {}), (201, {"id": 2}, {})])
+        fresh = FakeSession([(201, {"id": 1}, {})])
+        client = _ReauthenticatingClient(host=HOST, credential=_CredentialStub(), scheme="https")
+        client._session = session
+        client.replacement_session = fresh
+        aspects = _fast_aspects(action_pattern=pattern)
+
+        with testbase.raises(HttpForbiddenError):
+            _perform(client, leaf="/items", method="POST", body={"name": "x"}, exp_status=201, aspects=aspects)
+
+        testbase.assert_equal(client.auth_calls, 0)
+        testbase.assert_equal(len(session.calls), 1)
+        testbase.assert_equal(len(fresh.calls), 0)
     return
 
 
@@ -356,19 +400,21 @@ def test_myt436_reauthenticates_only_once():
 
 
 def test_myt436_no_reauthentication_for_an_aspects_session_or_an_expected_status():
+    # The status is 401 (the one status that re-authenticates by default, D36)
+    # so that these cases stay guarded by the aspects session / expected status.
     # The session supplied through the aspects is the caller's: it is never replaced.
-    aspects_session = FakeSession([(403, {"message": "forbidden"}, {})])
+    aspects_session = FakeSession([(401, {"message": "unauthorized"}, {})])
     client = _ReauthenticatingClient(host=HOST, credential=_CredentialStub(), scheme="https")
-    with testbase.raises(HttpForbiddenError):
+    with testbase.raises(HttpUnAuthorizedError):
         _perform(client, leaf="/user", aspects=AspectsRest(session=aspects_session))
     testbase.assert_equal(client.auth_calls, 0)
 
-    # A 403 the caller expects is a result, not an expired session.
-    session = FakeSession([(403, {"message": "forbidden"}, {})])
+    # A 401 the caller expects is a result, not an expired session.
+    session = FakeSession([(401, {"message": "unauthorized"}, {})])
     client = _ReauthenticatingClient(host=HOST, credential=_CredentialStub(), scheme="https")
     client._session = session
-    resp = _perform(client, leaf="/user", exp_status=[200, 403])
-    testbase.assert_equal(resp.status_code, 403)
+    resp = _perform(client, leaf="/user", exp_status=[200, 401])
+    testbase.assert_equal(resp.status_code, 401)
     testbase.assert_equal(client.auth_calls, 0)
     return
 

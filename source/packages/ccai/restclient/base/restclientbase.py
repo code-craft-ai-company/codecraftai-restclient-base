@@ -60,9 +60,11 @@ class RestClientBase:
     AUTHENTICATION_FAILURES = (HttpForbiddenError, HttpUnAuthorizedError)
 
     # Response status codes that cause the client to discard its session, re-authenticate once and
-    # re-send the call.  A subclass MAY narrow this (for example to (401,) when the service also answers
-    # 403 for rate limiting, so a rate-limited call is not sent twice).
-    AUTHENTICATION_FAILURE_STATUSES = (HTTPStatus.UNAUTHORIZED, HTTPStatus.FORBIDDEN)
+    # re-send the call.  The default is 401 only: a 403 says the credential is known but not permitted
+    # (or, on some services, rate limited), which a fresh login does not change, so a 403 is raised
+    # without re-authenticating and the call is not sent twice.  A subclass MAY widen this (for example
+    # to (401, 403)) when its service answers 403 for an expired session.
+    AUTHENTICATION_FAILURE_STATUSES = (HTTPStatus.UNAUTHORIZED,)
 
     def __init__(self, host: str, credential: BaseCredential, port: Optional[int] = None, scheme: Optional[str] = "https", headers: Optional[Dict[str, str]] = None, verify_certificate: Optional[bool] = None, aspects: AspectsRest = DEFAULT_REST_ASPECTS):
         """
@@ -378,7 +380,8 @@ class RestClientBase:
     def _should_reauthenticate(self, resp: Response, exp_list: List[int], aspects: AspectsRest, auth_retry: bool) -> bool:
         """
             Decides whether a response means the client's session has expired, so that the session is
-            discarded and the call is re-sent once after re-authenticating.
+            discarded and the call is re-sent once after re-authenticating.  Only a status listed in
+            :data:`AUTHENTICATION_FAILURE_STATUSES` (401 by default; a 403 is not) counts.
 
             :param resp: The response received.
             :param exp_list: The expected status codes; an expected status never triggers re-authentication.
