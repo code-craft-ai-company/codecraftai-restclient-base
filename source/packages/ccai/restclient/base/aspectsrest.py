@@ -166,10 +166,11 @@ class AspectsRest(AspectsBase):
                                                 failure.  The default, :func:`is_connect_phase_failure`,
                                                 accepts only failures before the request was delivered.
                                                 ``None`` accepts nothing beyond the listed types.
-            :param reauthenticate: Whether a call that fails authentication (a 401/403 answer or an
-                                   authentication error while sending) discards the client's session,
-                                   authenticates again and re-sends the call once.  ``False`` lets the
-                                   authentication failure propagate at once.
+            :param reauthenticate: Whether a call that fails authentication (an answer whose status is
+                                   in the client's ``AUTHENTICATION_FAILURE_STATUSES``, 401 by default,
+                                   or an authentication error while sending) discards the client's
+                                   session, authenticates again and re-sends the call once.  ``False``
+                                   lets the authentication failure propagate at once.
         """
         object.__setattr__(self, "__frozen__", False)
         
