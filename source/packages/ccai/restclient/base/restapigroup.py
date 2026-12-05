@@ -27,7 +27,11 @@ from typing import (
 
 import weakref
 
+from urllib.parse import quote
+
 from ccai.errors.exceptions import SemanticError
+
+from ccai.restclient.base.pagedlist import PagedList
 
 
 if TYPE_CHECKING:
@@ -66,12 +70,80 @@ class RestApiGroup:
     @property
     def client(self) -> "RestClientBase":
         """
-            Returns the owning rest client instance, or ``None`` when the
-            owning client has been garbage collected.
+            Returns the owning rest client instance.
+
+            The group holds its client weakly, so the caller must keep the
+            client alive for as long as its groups are used.
 
             :returns: The owning rest client.
+            :raises: SemanticError when the owning client has been garbage
+                collected (for example ``MyRestClient(...).repos.get(...)``
+                on a temporary client).
         """
         rtnval = self._client_ref()
+        if rtnval is None:
+            errmsg = (
+                "The REST client that owns this {0} has been garbage collected. "
+                "An api group holds its client weakly: keep a reference to the "
+                "client for as long as its groups are used, e.g. "
+                "'client = MyRestClient(...); client.<group>.<method>(...)' "
+                "rather than 'MyRestClient(...).<group>.<method>(...)'.".format(type(self).__name__)
+            )
+            raise SemanticError(errmsg)
+        return rtnval
+
+    def format_leaf(self, leaf_template: str, *, path_params: Dict[str, Any],
+                    multi_segment: Optional[List[str]] = None) -> str:
+        """
+            Fills the ``{name}`` placeholders of a path template with
+            percent-encoded parameter values, so every value stays inside
+            its own path segment: ``/``, ``?``, ``#``, ``%`` and spaces in a
+            value can neither add path segments, start a query string or
+            fragment, nor walk to another route.
+
+            :param leaf_template: The path template, for example
+                ``"/repos/{owner}/{repo}/labels/{name}"``.
+            :param path_params: Mapping of placeholder name to value.
+            :param multi_segment: Names of the parameters whose value is a
+                ``/``-separated path (for example a file path).  Each of
+                their segments is encoded on its own and the ``/``
+                separators are kept.
+
+            :returns: The leaf with every placeholder filled.
+            :raises: ValueError when a value is empty, or a value (or a
+                segment of a multi-segment value) is ``.`` or ``..``.
+        """
+        if multi_segment is None:
+            multi_segment = []
+
+        encoded_params: Dict[str, str] = {}
+        for param_name, param_value in path_params.items():
+            text_value = format(param_value)
+
+            if param_name in multi_segment:
+                segments = text_value.split("/")
+                for segment in segments:
+                    if segment in (".", ".."):
+                        err_msg = (
+                            "Path parameter {0!r} has the value {1!r}, which contains the "
+                            "dot segment {2!r}; dot segments would move the request to "
+                            "another route.".format(param_name, text_value, segment)
+                        )
+                        raise ValueError(err_msg)
+                encoded_value = "/".join([quote(segment, safe="") for segment in segments])
+            else:
+                if text_value in ("", ".", ".."):
+                    err_msg = (
+                        "Path parameter {0!r} has the value {1!r}, which does not name a "
+                        "path segment; it would move the request to another "
+                        "route.".format(param_name, text_value)
+                    )
+                    raise ValueError(err_msg)
+                encoded_value = quote(text_value, safe="")
+
+            encoded_params[param_name] = encoded_value
+
+        rtnval = leaf_template.format(**encoded_params)
         return rtnval
 
     def _parse_item(self, data: Dict[str, Any], item_type: type) -> Any:
@@ -98,6 +170,144 @@ class RestApiGroup:
             # Fallback: return the raw dict when the payload does not fit
             # the target schema (shape mismatch / missing keys).
             rtnval = data
+        return rtnval
+
+    # ------------------------------------------------------------------
+    # response body helpers used by generated methods
+    # ------------------------------------------------------------------
+
+    def _is_raw_response(self, resp: "Response") -> bool:
+        """
+            Decides whether a response carries a body that must not be
+            decoded as JSON: it declares a ``Content-Type`` that is not
+            JSON (for example a ``.diff`` or ``raw`` media type the caller
+            asked for through ``headers``).  A response without a
+            ``Content-Type`` is treated as JSON.
+
+            :param resp: The response.
+
+            :returns: ``True`` when the body is not JSON.
+        """
+        rtnval = False
+
+        media_type = _media_type_of(resp)
+        if len(media_type) > 0:
+            is_json = media_type in ("application/json", "text/json") or media_type.endswith("+json")
+            if not is_json:
+                rtnval = True
+
+        return rtnval
+
+    def _read_raw_body(self, resp: "Response") -> Any:
+        """
+            Returns a non-JSON response body: text for ``text/*`` media
+            types and for media types that declare a ``charset``, bytes
+            otherwise.
+
+            :param resp: The response.
+
+            :returns: The body as ``str`` or ``bytes``.
+        """
+        content_type = resp.headers.get("Content-Type", "") or ""
+        media_type = _media_type_of(resp)
+
+        if media_type.startswith("text/") or "charset=" in content_type.lower():
+            rtnval = resp.text
+        else:
+            rtnval = resp.content
+
+        return rtnval
+
+    def _open_event_stream(self, resp: "Response") -> Any:
+        """
+            Hook for operations whose success response is a
+            ``text/event-stream``.  Generated methods send those requests
+            with ``stream=True`` and return what this hook returns.  The
+            default returns the unconsumed streaming
+            :class:`requests.Response` (iterate it with ``iter_lines()``);
+            a group base class MAY override it to yield parsed events.
+
+            :param resp: The streaming response.
+
+            :returns: The streaming response.
+        """
+        rtnval = resp
+        return rtnval
+
+    # ------------------------------------------------------------------
+    # fetch_page_by_url
+    # ------------------------------------------------------------------
+
+    def fetch_page_by_url(
+        self,
+        url: str,
+        *,
+        item_type: Optional[type] = None,
+        exp_status: Optional[List[int]] = None,
+        headers: Optional[Dict[str, str]] = None,
+        aspects: Optional["AspectsRest"] = None,
+    ) -> PagedList:
+        """
+            Fetches one page of a ``Link``-header paginated collection by
+            its URL, for example ``page.links["next"].url`` of a
+            :class:`PagedList` a generated method returned.  The call goes
+            through :meth:`RestClientBase.perform_call`, so authentication,
+            aspects and error mapping are the same as for the generated
+            methods.
+
+            :param url: The absolute page URL.  It must be on the client's
+                own origin, so credentials are never sent to a host named by
+                a response header.
+            :param item_type: Optional item type each element is parsed
+                into (see :meth:`_parse_item`).
+            :param exp_status: Expected status codes, ``[200]`` by default.
+            :param headers: Optional headers sent instead of the client's
+                default headers.
+            :param aspects: Optional aspects, the client's by default.
+
+            :returns: The page as a :class:`PagedList`.
+            :raises: ValueError when ``url`` is not on the client's origin.
+        """
+        client = self.client
+        if aspects is None:
+            aspects = client.aspects
+
+        if exp_status is None:
+            exp_status = [200]
+
+        origin = client._host_url
+        if not (url == origin or url.startswith(origin + "/") or url.startswith(origin + "?")):
+            err_msg = (
+                "fetch_page_by_url: the page URL {0!r} is not on the client's "
+                "origin {1!r}.".format(url, origin)
+            )
+            raise ValueError(err_msg)
+
+        header_params = dict(client.headers)
+        if headers is not None:
+            header_params = dict(headers)
+
+        resp = client.perform_call(
+            leaf=url,
+            method="GET",
+            params=None,
+            body=None,
+            exp_status=exp_status,
+            headers=header_params if header_params else None,
+            context_msg=None,
+            aspects=aspects,
+        )
+
+        raw_data = None
+        items: List[Any] = []
+        if len(resp.content) > 0:
+            raw_data = resp.json()
+            for item in raw_data:
+                if item_type is not None:
+                    item = self._parse_item(item, item_type)
+                items.append(item)
+
+        rtnval = PagedList(items, dict(resp.headers), raw_data)
         return rtnval
 
     # ------------------------------------------------------------------
@@ -407,6 +617,21 @@ class RestApiGroup:
             link_header = response.headers.get("Link", "")
             next_url = _parse_next_link(link_header=link_header)
         return
+
+
+def _media_type_of(resp: "Response") -> str:
+    """
+        Returns the lower-case media type of a response's ``Content-Type``
+        header without its parameters, or an empty string when the header
+        is absent.
+
+        :param resp: The response.
+
+        :returns: The media type, for example ``"application/json"``.
+    """
+    content_type = resp.headers.get("Content-Type", "") or ""
+    rtnval = content_type.split(";")[0].strip().lower()
+    return rtnval
 
 
 def _parse_next_link(*, link_header: str) -> Optional[str]:

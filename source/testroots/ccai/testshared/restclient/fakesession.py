@@ -153,14 +153,18 @@ class FakeSession:
         """
             Records the request and prepares it exactly as
             :class:`requests.Session` would (query string encoded into the
-            URL, JSON body serialised).
+            URL, JSON body serialised).  The recorded body is the JSON body,
+            or the raw ``data`` body when no JSON body was given.
 
             :param request: The :class:`requests.Request` built by the client.
 
             :returns: The prepared request to pass to :meth:`send`.
         """
         prepared = request.prepare()
-        self._record(request.method, prepared.url, request.params, request.headers, request.json)
+        body = request.json
+        if body is None and request.data:
+            body = request.data
+        self._record(request.method, prepared.url, request.params, request.headers, body)
         return prepared
 
     def send(self, request: PreparedRequest, **kwargs) -> Response:
@@ -174,6 +178,7 @@ class FakeSession:
         call = self.last_call
         call.timeout = kwargs.get("timeout")
         call.verify = kwargs.get("verify")
+        call.extra = {name: value for name, value in kwargs.items() if name not in ("timeout", "verify")}
         rtnval = self._next_response(request.method, request.url)
         return rtnval
 

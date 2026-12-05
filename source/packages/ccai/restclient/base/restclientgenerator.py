@@ -16,6 +16,7 @@ import re
 
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import yaml
 
@@ -64,6 +65,7 @@ class ParameterSpec:
     required: bool
     schema: Dict[str, Any]
     description: str
+    multi_segment: bool = False  # A path parameter whose value is a '/'-separated path (encoded per segment)
 
 
 @dataclass
@@ -82,8 +84,9 @@ class OperationSpec:
     request_body: Optional[Dict[str, Any]]
     responses: Dict[str, Any]
     external_docs: Optional[Dict[str, Any]] = None
-    response_schema_info: Optional[Dict[str, Any]] = None  # Extracted 200 response schema info
+    response_schema_info: Optional[Dict[str, Any]] = None  # Extracted 2xx response schema info
     archetype: Optional[str] = None
+    server_url: Optional[str] = None  # Absolute URL from an operation-level 'servers' override
 
 
 @dataclass
@@ -113,9 +116,21 @@ class RestClientGenerator:
     GROUP_MODULE_ROOT = "ccai.github.rest.clients.public.groups"
     CLIENT_MODULE_ROOT = "ccai.github.rest.clients.public"
 
+    # Name of the directory (next to 'groups') the schema modules are written to.
+    SCHEMAS_DIRNAME = "schemas"
+
+    # Path parameter names whose values are '/'-separated paths in every operation (for example a file
+    # 'path' or a git 'ref').  They are percent-encoded per segment; every other path parameter is encoded
+    # as a single segment.  Per operation, api hints ("multi-segment-parameters": [...]) and an
+    # 'x-multi-segment: true' parameter extension do the same.
+    MULTI_SEGMENT_PARAMETER_NAMES: Tuple[str, ...] = ()
+
 
     DEFAULT_PAGINATION_DETECTION_HINTS = {
         "detection_rules": {
+            "link_header": {
+                "enabled": True
+            },
             "query_parameters": {
                 "parameters": ["page", "per_page"],
                 "enabled": True
@@ -149,7 +164,10 @@ class RestClientGenerator:
         self._schema_imports: Dict[str, str] = {}  # TypeName -> f"from {SCHEMA_MODULE_ROOT}.file import TypeName"
         
         # Load pagination hints
-        self._pagination_hints = self.DEFAULT_PAGINATION_DETECTION_HINTS
+        self._pagination_hints = self._load_pagination_hints()
+
+        # Path of the spec's server URL (e.g. '/api/v1'), emitted as the generated client's BASE_PATH
+        self._base_path = self._spec_base_path()
         
         # Load API hints
         self._api_hints = self._load_api_hints()
@@ -165,7 +183,7 @@ class RestClientGenerator:
         """
         clients_root = self._clients_root
         groups_dir = clients_root / "groups"
-        schemas_dir = clients_root / "schemas"
+        schemas_dir = clients_root / self.SCHEMAS_DIRNAME
 
         for directory in (groups_dir, schemas_dir):
             directory.mkdir(parents=True, exist_ok=True)
@@ -280,6 +298,7 @@ class RestClientGenerator:
             required = bool(param_def.get("required", False))
             schema = param_def.get("schema", {})
             description = param_def.get("description", "")
+            multi_segment = bool(param_def.get("x-multi-segment", False))
             parameters.append(
                 ParameterSpec(
                     name=name,
@@ -287,6 +306,7 @@ class RestClientGenerator:
                     required=required,
                     schema=schema,
                     description=description,
+                    multi_segment=multi_segment,
                 )
             )
         return parameters
@@ -346,6 +366,29 @@ class RestClientGenerator:
         
         return
 
+    def _declares_link_header(self, responses: Dict[str, Any]) -> bool:
+        """
+            Determine whether a success response declares a 'Link' header, which is pagination evidence when
+            the pagination hints enable the link_header rule.
+
+            :param responses: The operation's responses.
+
+            :returns: True when a 2xx response declares a 'Link' header.
+        """
+        rtnval = False
+
+        link_rule = self._pagination_hints.get("detection_rules", {}).get("link_header", {})
+        if link_rule.get("enabled", False):
+            for code_str, response_desc in responses.items():
+                if not (code_str.isdigit() and 200 <= int(code_str) < 300):
+                    continue
+                response_desc = self._dereference_response(response_desc)
+                for header_name in (response_desc.get("headers") or {}).keys():
+                    if header_name.lower() == "link":
+                        rtnval = True
+
+        return rtnval
+
     def _dereference_parameter(self, param_entry: dict) -> dict:
         if "$ref" in param_entry:
             ref_path = param_entry["$ref"]
@@ -355,6 +398,23 @@ class RestClientGenerator:
                 raise ValueError(errmsg)
             return resolved
         return param_entry
+
+    def _dereference_response(self, response_desc: Any) -> Dict[str, Any]:
+        """
+            Resolve a '#/components/responses/...' reference of a response description.
+
+            :param response_desc: The response description or reference.
+
+            :returns: The response description, or an empty dictionary when it is not one.
+        """
+        rtnval: Dict[str, Any] = {}
+        if isinstance(response_desc, dict):
+            rtnval = response_desc
+            if "$ref" in response_desc:
+                resolved = self._resolve_ref(response_desc["$ref"])
+                if isinstance(resolved, dict):
+                    rtnval = resolved
+        return rtnval
 
     def _derive_group_and_method(self, operation_id: str, tags: List[str], path: str, http_method: str) -> Tuple[str, str]:
         """
@@ -438,6 +498,8 @@ class RestClientGenerator:
             if response_schema_info and response_schema_info.get("type") == "list":
                 if self._has_pagination_parameters(parameters):
                     return "paged-collection"
+                if self._declares_link_header(op_desc.get("responses", {})):
+                    return "paged-collection"
                 return "collection"
 
         if method == "delete":
@@ -461,11 +523,47 @@ class RestClientGenerator:
         """
             Determine the return type for the method.
         """
+        response_kind = self._response_kind(op)
+        if response_kind == "event-stream":
+            return "Any"
+        if response_kind == "redirect":
+            return "Union[bytes, str]"
+        if response_kind == "raw":
+            if self._raw_response_is_text(op):
+                return "str"
+            return "bytes"
+
         schema_info = op.response_schema_info
         
         if not schema_info:
             return "Any"
-        
+
+        by_status = dict(schema_info.get("by_status", {}))
+        if self._list_has_accepted_status(op):
+            by_status.pop(202, None)
+        if by_status:
+            type_names: List[str] = []
+            for each_info in [schema_info] + [by_status[code] for code in sorted(by_status.keys())]:
+                type_name = self._return_type_for_info(op, each_info)
+                if type_name not in type_names:
+                    type_names.append(type_name)
+            if "Any" in type_names:
+                return "Any"
+            if len(type_names) == 1:
+                return type_names[0]
+            return f"Union[{', '.join(type_names)}]"
+
+        return self._return_type_for_info(op, schema_info)
+
+    def _return_type_for_info(self, op: OperationSpec, schema_info: Dict[str, Any]) -> str:
+        """
+            Determine the return type for one response schema of an operation.
+
+            :param op: The operation.
+            :param schema_info: The schema information of the response.
+
+            :returns: The type annotation text.
+        """
         if schema_info.get("type") == "list":
             item_schema = schema_info.get("item_schema", {})
             item_type = self._schema_to_type(item_schema)
@@ -528,50 +626,117 @@ class RestClientGenerator:
 
     def _extract_response_schema_info(self, responses: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         """
-            Extract schema information from the 200 response.
+            Extract schema information from the success (2xx) responses that carry a JSON schema.
+
+            The primary schema is taken from 200, then 201, then 202, then any other 2xx response.  When
+            another 2xx response declares a different schema, its information is kept under 'by_status'
+            (status code -> info) so the generated method can choose the parser by the received status.
             
             :returns: Dictionary with 'type' ('single' or 'list'), 'schema' (the schema dict),
-                      and 'item_type' (for lists)
+                      'item_schema' (for lists) and optionally 'by_status'
         """
-        # Look for 200 response
-        response_200 = responses.get("200")
-        if not response_200:
+        schemas_by_status: Dict[int, Dict[str, Any]] = {}
+        for code_str, response_desc in responses.items():
+            if not (code_str.isdigit() and 200 <= int(code_str) < 300):
+                continue
+            response_desc = self._dereference_response(response_desc)
+            json_content = self._json_media_content(response_desc.get("content", {}))
+            if not json_content:
+                continue
+            schema = json_content.get("schema", {})
+            if schema:
+                schemas_by_status[int(code_str)] = schema
+
+        if not schemas_by_status:
             return None
-        
-        content = response_200.get("content", {})
-        json_content = content.get("application/json")
-        if not json_content:
-            return None
-        
-        schema = json_content.get("schema", {})
-        if not schema:
-            return None
-        
-        # Determine if it's a list or single object
-        schema_type = schema.get("type")
-        
-        if schema_type == "array":
-            items_schema = schema.get("items", {})
-            return {
+
+        preferred_order = [200, 201, 202] + sorted([code for code in schemas_by_status if code not in (200, 201, 202)])
+        status_order = [code for code in preferred_order if code in schemas_by_status]
+
+        primary_schema = schemas_by_status[status_order[0]]
+        rtnval = self._schema_info_for(primary_schema)
+        rtnval["status"] = status_order[0]
+
+        by_status: Dict[int, Dict[str, Any]] = {}
+        for code in status_order[1:]:
+            if schemas_by_status[code] != primary_schema:
+                by_status[code] = self._schema_info_for(schemas_by_status[code])
+        if by_status:
+            rtnval["by_status"] = by_status
+
+        return rtnval
+
+    def _schema_info_for(self, schema: Dict[str, Any]) -> Dict[str, Any]:
+        """
+            Builds the schema information of one response schema.
+
+            :param schema: The response schema.
+
+            :returns: Dictionary with 'type' ('single' or 'list'), 'schema' and, for lists, 'item_schema'.
+        """
+        if schema.get("type") == "array":
+            rtnval = {
                 "type": "list",
                 "schema": schema,
-                "item_schema": items_schema
+                "item_schema": schema.get("items", {})
             }
         else:
-            return {
+            rtnval = {
                 "type": "single",
                 "schema": schema
             }
+        return rtnval
     
     def _extract_request_body_schema(self, request_body: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         """
             Extract schema from request body.
         """
         content = request_body.get("content", {})
-        json_content = content.get("application/json")
+        json_content = self._json_media_content(content)
         if json_content:
             return json_content.get("schema")
         return None
+
+    def _extract_raw_request_media_type(self, request_body: Optional[Dict[str, Any]]) -> Optional[str]:
+        """
+            Returns the media type of a request body that is sent raw rather than as JSON (for example
+            'application/octet-stream' or 'text/plain'), or None when the body is JSON, absent or multipart.
+
+            :param request_body: The operation's 'requestBody' description.
+
+            :returns: The media type or None.
+        """
+        rtnval = None
+        if request_body:
+            content = request_body.get("content", {})
+            if content and self._json_media_content(content) is None:
+                for media_type in content.keys():
+                    if not media_type.lower().startswith("multipart/"):
+                        rtnval = media_type
+                        break
+        return rtnval
+
+    def _json_media_content(self, content: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """
+            Returns the 'application/json' (or other '+json') entry of an OpenAPI content map.
+
+            :param content: The content map, media type -> media type object.
+
+            :returns: The media type object, or None when the content has no JSON media type.
+        """
+        rtnval = None
+        if content:
+            if "application/json" in content:
+                rtnval = content["application/json"]
+            else:
+                for media_type, media_desc in content.items():
+                    base_type = media_type.split(";")[0].strip().lower()
+                    if base_type.endswith("+json"):
+                        rtnval = media_desc
+                        break
+        if rtnval is None and content and "application/json" in content:
+            rtnval = {}
+        return rtnval
 
     def _extract_schema_refs(self, obj: Any, refs_set: set):
         """
@@ -622,11 +787,19 @@ class RestClientGenerator:
         base_class_name = self.REST_CLIENT_BASE_CLASS.__name__
         body_lines.append(f"class {self._client_class_name}({base_class_name}):")
         body_lines.append('    """')
-        body_lines.append("        GitHub public REST API client generated from the OpenAPI specification.")
+        api_title = literal_text(self._spec.get("info", {}).get("title", "")).strip()
+        if api_title:
+            body_lines.append(f"        REST API client for the {api_title}, generated from the OpenAPI specification.")
+        else:
+            body_lines.append("        REST API client generated from the OpenAPI specification.")
         body_lines.append("    \"\"\"")
+        if self._base_path:
+            body_lines.append("")
+            body_lines.append(f"    BASE_PATH = \"{self._base_path}\"")
+            body_lines.append("")
         aspects_type_name = self.ASPECTS_TYPE.__name__
-        body_lines.append(f"    def __init__(self, host: str, credential: BaseCredential, port: Optional[int] = None, scheme: Optional[str] = \"https\", aspects: {aspects_type_name} = DEFAULT_REST_ASPECTS):")
-        body_lines.append("        super().__init__(host, credential, port, scheme=scheme, aspects=aspects)")
+        body_lines.append(f"    def __init__(self, host: str, credential: BaseCredential, port: Optional[int] = None, scheme: Optional[str] = \"https\", headers: Optional[Dict[str, str]] = None, verify_certificate: Optional[bool] = None, aspects: {aspects_type_name} = DEFAULT_REST_ASPECTS):")
+        body_lines.append("        super().__init__(host, credential, port, scheme=scheme, headers=headers, verify_certificate=verify_certificate, aspects=aspects)")
 
         for group in sorted_groups:
             gclass = f"{self._safe_pascal(group)}ApiGroup"
@@ -644,7 +817,7 @@ class RestClientGenerator:
             body_lines.append(f"        return self.{attr_name}")
             body_lines.append("")
 
-        typing_imports = ["from typing import Optional"]
+        typing_imports = ["from typing import Dict, Optional"]
         module_imports = ["import weakref"]
         native_from_imports: List[str] = []
         third_party_imports: List[str] = []
@@ -690,12 +863,14 @@ class RestClientGenerator:
             # Collect from response schemas
             schema_info = op.response_schema_info
             if schema_info:
-                if schema_info.get("type") == "list":
-                    item_schema = schema_info.get("item_schema", {})
-                    self._collect_schema_types_from_schema(item_schema, used_types)
-                elif schema_info.get("type") == "single":
-                    schema = schema_info.get("schema", {})
-                    self._collect_schema_types_from_schema(schema, used_types)
+                schema_infos = [schema_info] + list(schema_info.get("by_status", {}).values())
+                for each_info in schema_infos:
+                    if each_info.get("type") == "list":
+                        item_schema = each_info.get("item_schema", {})
+                        self._collect_schema_types_from_schema(item_schema, used_types)
+                    elif each_info.get("type") == "single":
+                        schema = each_info.get("schema", {})
+                        self._collect_schema_types_from_schema(schema, used_types)
             
             # Collect from request body
             if op.request_body:
@@ -721,7 +896,7 @@ class RestClientGenerator:
 
         # Generate imports
         module_lines: List[str] = [AUTO_GENERATED_BANNER]
-        typing_imports = ["from typing import Any, Dict, List, Optional, Union"]
+        typing_imports = ["from typing import IO, Any, Dict, List, Optional, Union"]
         module_imports: List[str] = []
         native_from_imports: List[str] = []
         third_party_imports: List[str] = []
@@ -755,33 +930,51 @@ class RestClientGenerator:
     
     def _generate_method_body(self, op: OperationSpec, path_params: List[ParameterSpec], 
                                query_params: List[ParameterSpec], header_params: List[ParameterSpec],
-                               has_body: bool) -> List[str]:
+                               has_body: bool, raw_body_names: Optional[Tuple[str, str]] = None) -> List[str]:
         """
             Generate the method body that makes the HTTP call.
+
+            :param op: The operation.
+            :param path_params: The path parameters.
+            :param query_params: The query parameters.
+            :param header_params: The header parameters.
+            :param has_body: Whether the method takes a JSON 'body' argument.
+            :param raw_body_names: For a raw (non-JSON) request body, the names of the data and content
+                                   type arguments.
         """
         lines: List[str] = []
+        response_kind = self._response_kind(op)
         
         # Get client reference and check aspects
         lines.append("        client = self.client")
         lines.append("        if aspects is None:")
         lines.append("            aspects = client.aspects")
         lines.append("")
-        lines.append("        header_params = client.headers")
+        # Work on a copy so per-call header values never leak into the client's default headers.
+        lines.append("        header_params = dict(client.headers)")
         lines.append("        if headers is not None:")
-        lines.append("            header_params = headers")
+        lines.append("            header_params = dict(headers)")
         lines.append("")
         
-        # Build path
+        # Build path.  An operation-level 'servers' override makes the leaf an absolute URL.
+        leaf_path = op.path
+        if op.server_url:
+            leaf_path = f"{op.server_url}{op.path}"
+
         if path_params:
-            lines.append(f"        leaf_template = \"{op.path}\"")
+            lines.append(f"        leaf_template = \"{leaf_path}\"")
             lines.append("        path_params = {")
             for param in path_params:
                 param_name = self._safe_snake(param.name)
                 lines.append(f"            '{param.name}': {param_name},")
             lines.append("        }")
-            lines.append("        call_leaf = leaf_template.format(**path_params)")
+            multi_segment_names = [param.name for param in path_params if param.multi_segment]
+            if multi_segment_names:
+                lines.append(f"        call_leaf = self.format_leaf(leaf_template, path_params=path_params, multi_segment={multi_segment_names!r})")
+            else:
+                lines.append("        call_leaf = self.format_leaf(leaf_template, path_params=path_params)")
         else:
-            lines.append(f"        call_leaf = \"{op.path}\"")
+            lines.append(f"        call_leaf = \"{leaf_path}\"")
         lines.append("")
         
         # Build query params
@@ -790,23 +983,31 @@ class RestClientGenerator:
             for param in query_params:
                 param_name = self._safe_snake(param.name)
                 lines.append(f"        if {param_name} is not None:")
-                lines.append(f"            query_params['{param.name}'] = {param_name}")
+                if param.schema.get("type") == "boolean":
+                    # The API documents boolean query values as 'true'/'false', not Python's 'True'/'False'.
+                    lines.append(f"            query_params['{param.name}'] = str({param_name}).lower() if isinstance({param_name}, bool) else {param_name}")
+                else:
+                    lines.append(f"            query_params['{param.name}'] = {param_name}")
         else:
             lines.append("        query_params = None")
         lines.append("")
         
         # Build header params
-        if header_params:
-            lines.append("        if header_params is None:")
-            lines.append("            header_params = {}")
+        if header_params or raw_body_names or response_kind == "event-stream":
             for param in header_params:
                 param_name = self._safe_snake(param.name)
                 lines.append(f"        if {param_name} is not None:")
                 lines.append(f"            header_params['{param.name}'] = {param_name}")
+            if raw_body_names:
+                lines.append(f"        header_params['Content-Type'] = {raw_body_names[1]}")
+            if response_kind == "event-stream":
+                lines.append("        header_params['Accept'] = 'text/event-stream'")
         lines.append("")
         
         # Make the call
         default_exp_status = self._expected_status_codes(op.responses)
+        if response_kind == "redirect":
+            default_exp_status = default_exp_status + self._redirect_status_codes(op.responses)
         lines.append(f"        if exp_status is None:")
         lines.append(f"            exp_status = {default_exp_status}")
         lines.append("")
@@ -822,6 +1023,12 @@ class RestClientGenerator:
         lines.append("            headers=header_params if header_params else None,")
         lines.append("            context_msg=None,")
         lines.append("            aspects=aspects,")
+        if raw_body_names:
+            lines.append(f"            data={raw_body_names[0]},")
+        if response_kind == "redirect":
+            lines.append("            allow_redirects=allow_redirects,")
+        if response_kind == "event-stream":
+            lines.append("            stream=True,")
         lines.append("        )")
         
         # Parse and return response
@@ -838,11 +1045,14 @@ class RestClientGenerator:
             2. Request body with schema type (positional, if present)
             3. Mandatory query/header parameters (positional)
             4. * (keyword-only marker)
-            5. Optional query/header parameters (kwargs)
-            6. aspects parameter (framework, last)
+            5. Raw (non-JSON) request body and its content type (keyword-only, if present)
+            6. Optional query/header parameters (kwargs)
+            7. allow_redirects for redirect-only operations
+            8. aspects parameter (framework, last)
         """
         lines: List[str] = []
         method_name = self._safe_snake(op.method_name)
+        response_kind = self._response_kind(op)
         
         # Build signature parts
         sig_params: List[str] = ["self"]
@@ -860,11 +1070,17 @@ class RestClientGenerator:
         
         # 2. Request body with actual schema type
         body_type_str = None
+        raw_media_type = None
         if op.request_body:
             body_schema = self._extract_request_body_schema(op.request_body)
             if body_schema:
                 body_type_str = self._schema_to_type(body_schema)
+                if self._schema_resolves_to_class(body_schema):
+                    # A generated SchemaObject is serialised with to_dict() by perform_call; a plain dict is sent as is.
+                    body_type_str = f"Union[{body_type_str}, Dict[str, Any]]"
                 sig_params.append(f"body: {body_type_str}")
+            else:
+                raw_media_type = self._extract_raw_request_media_type(op.request_body)
         
         # 3. Mandatory (required) query/header parameters
         mandatory_qh_params = [p for p in query_params + header_params if p.required]
@@ -875,16 +1091,41 @@ class RestClientGenerator:
         
         # 4. Mark start of keyword-only parameters
         sig_params.append("*")
+
+        # 5. Raw (non-JSON) request body, keyword-only so it never shifts the positional parameters
+        raw_body_names: Optional[Tuple[str, str]] = None
+        if raw_media_type is not None:
+            taken_names = set([self._safe_snake(p.name) for p in op.parameters])
+            data_name = "data" if "data" not in taken_names else "request_data"
+            content_type_name = "content_type" if "content_type" not in taken_names else "request_content_type"
+            raw_body_names = (data_name, content_type_name)
+            if op.request_body.get("required", False):
+                sig_params.append(f"{data_name}: Union[bytes, str, IO[bytes]]")
+            else:
+                sig_params.append(f"{data_name}: Optional[Union[bytes, str, IO[bytes]]] = None")
+            sig_params.append(f"{content_type_name}: str = \"{raw_media_type}\"")
         
-        # 5. Optional query/header parameters
+        # 6. Optional query/header parameters.  A spec default is not copied into the signature (it would be
+        #    sent on every call); the server applies it when the parameter is omitted.  The paging parameters
+        #    keep their spec defaults.
+        server_defaults: List[Tuple[str, Any]] = []
         optional_qh_params = [p for p in query_params + header_params if not p.required]
         for param in optional_qh_params:
             param_name = self._safe_snake(param.name)
             param_type = self._schema_to_type(param.schema)
-            default = self._field_default_literal(param.schema, False) or "None"
+            if self._is_paging_parameter(param):
+                default = self._field_default_literal(param.schema, False) or "None"
+            else:
+                default = "None"
+                if "default" in param.schema:
+                    server_defaults.append((param_name, param.schema["default"]))
             sig_params.append(f"{param_name}: Optional[{param_type}] = {default}")
+
+        # 7. Redirect-only operations may return the redirect instead of following it
+        if response_kind == "redirect":
+            sig_params.append("allow_redirects: bool = True")
         
-        # 6. Framework parameters (optional)
+        # 8. Framework parameters (optional)
         sig_params.append("exp_status: Optional[List[int]] = None")
         sig_params.append("headers: Optional[Dict[str, str]] = None")
         aspects_type_name = self.ASPECTS_TYPE.__name__
@@ -903,10 +1144,27 @@ class RestClientGenerator:
         if op.description and op.description != op.summary:
             lines.append(f"            ")
             lines.append(f"            {literal_text(op.description)}")
+
+        notes: List[str] = []
+        if raw_body_names:
+            notes.append(f":param {raw_body_names[0]}: The raw request body, sent as-is with the '{raw_body_names[1]}' media type.")
+        for param_name, default_value in server_defaults:
+            default_text = literal_text(json.dumps(default_value)).replace('"""', '\\"\\"\\"')
+            notes.append(f":param {param_name}: Not sent when None; the service then applies its default {default_text}.")
+        if response_kind == "redirect":
+            notes.append(":param allow_redirects: When False the redirect is not followed and its Location URL is returned.")
+            notes.append(":returns: The downloaded body (str for text, otherwise bytes), or the Location URL of the redirect.")
+        elif response_kind == "event-stream":
+            notes.append(":returns: The open event stream (see RestApiGroup._open_event_stream).")
+        if notes:
+            lines.append("            ")
+            for note in notes:
+                lines.append(f"            {note}")
         lines.append("        \"\"\"")
         
         # Generate method body
-        lines.extend(self._generate_method_body(op, path_params, query_params, header_params, body_type_str is not None))
+        lines.extend(self._generate_method_body(op, path_params, query_params, header_params, body_type_str is not None,
+                                                raw_body_names))
         
         return lines
 
@@ -916,56 +1174,109 @@ class RestClientGenerator:
         """
         lines: List[str] = []
         schema_info = op.response_schema_info
+        response_kind = self._response_kind(op)
 
-        # A success status can legitimately carry no content (204/205, or an empty
-        # 202 "Accepted"). Guard resp.json() so those return None instead of raising
-        # on an empty body; any other status still parses, so an unexpected-empty 200
-        # surfaces as an error rather than being silently masked.
-        no_content_guard = "resp.status_code in (204, 205) or (resp.status_code == 202 and len(resp.content) == 0)"
-
-        if not schema_info:
-            lines.append(f"        if {no_content_guard}:")
-            lines.append("            rtnval = None")
-            lines.append("        else:")
-            lines.append("            rtnval = resp.json()")
+        if response_kind == "event-stream":
+            lines.append("        rtnval = self._open_event_stream(resp)")
             lines.append("        return rtnval")
             return lines
+
+        if response_kind == "redirect":
+            lines.append("        if 300 <= resp.status_code < 400:")
+            lines.append("            rtnval = resp.headers.get(\"Location\")")
+            lines.append("        else:")
+            lines.append("            rtnval = self._read_raw_body(resp)")
+            lines.append("        return rtnval")
+            return lines
+
+        # A success status can legitimately carry no content (204/205, an empty 200 or 202).  Decide on
+        # the body, not the status, so no success with an empty body reaches resp.json().
+        if response_kind == "raw":
+            raw_attribute = "text" if self._raw_response_is_text(op) else "content"
+            lines.append("        if len(resp.content) == 0:")
+            lines.append("            rtnval = None")
+            lines.append("        else:")
+            lines.append(f"            rtnval = resp.{raw_attribute}")
+            lines.append("        return rtnval")
+            return lines
+
+        empty_value = "None"
+        accepted_guard = False
+        if schema_info and schema_info.get("type") == "list":
+            item_type = self._schema_to_type(schema_info.get("item_schema", {}))
+            if self._is_paginated_operation(op):
+                pagedlist_type_name = self.PAGEDLIST_TYPE.__name__
+                empty_value = f"{pagedlist_type_name}[{item_type}]([], dict(resp.headers), None)"
+            else:
+                empty_value = "[]"
+            accepted_guard = self._list_has_accepted_status(op)
+
+        first_branch = "if"
+        if accepted_guard:
+            # 202 Accepted: the list is not available yet (e.g. statistics still being computed).  None keeps
+            # that apart from an empty result.
+            lines.append("        if resp.status_code == 202:")
+            lines.append("            rtnval = None")
+            first_branch = "elif"
+        lines.append(f"        {first_branch} len(resp.content) == 0:")
+        lines.append(f"            rtnval = {empty_value}")
+        lines.append("        elif self._is_raw_response(resp):")
+        lines.append("            rtnval = self._read_raw_body(resp)")
+        lines.append("        else:")
+
+        if not schema_info:
+            lines.append("            rtnval = resp.json()")
+        else:
+            lines.append("            raw_data = resp.json()")
+            by_status = schema_info.get("by_status", {})
+            if accepted_guard:
+                by_status = {code: info for code, info in by_status.items() if code != 202}
+            if by_status:
+                keyword = "if"
+                for status_code in sorted(by_status.keys()):
+                    lines.append(f"            {keyword} resp.status_code == {status_code}:")
+                    lines.extend(self._generate_parse_lines(op, by_status[status_code], 16))
+                    keyword = "elif"
+                lines.append("            else:")
+                lines.extend(self._generate_parse_lines(op, schema_info, 16))
+            else:
+                lines.extend(self._generate_parse_lines(op, schema_info, 12))
+        lines.append("        return rtnval")
+
+        return lines
+
+    def _generate_parse_lines(self, op: OperationSpec, schema_info: Dict[str, Any], indent: int) -> List[str]:
+        """
+            Generate the lines that turn the decoded JSON 'raw_data' into 'rtnval' for one response schema.
+
+            :param op: The operation.
+            :param schema_info: The schema information of the response.
+            :param indent: The indentation of the emitted lines.
+
+            :returns: The lines.
+        """
+        lines: List[str] = []
+        pad = " " * indent
 
         if schema_info.get("type") == "list":
             item_schema = schema_info.get("item_schema", {})
             item_type = self._schema_to_type(item_schema)
-
-            lines.append("        raw_data = resp.json()")
-            lines.append(f"        items = [self._parse_item(item, {item_type}) for item in raw_data]")
-
+            lines.append(f"{pad}items = [self._parse_item(item, {item_type}) for item in raw_data]")
             if self._is_paginated_operation(op):
                 pagedlist_type_name = self.PAGEDLIST_TYPE.__name__
-                lines.append(f"        rtnval = {pagedlist_type_name}[{item_type}](items, dict(resp.headers), raw_data)")
-                lines.append("        return rtnval")
+                lines.append(f"{pad}rtnval = {pagedlist_type_name}[{item_type}](items, dict(resp.headers), raw_data)")
             else:
-                lines.append("        return items")
-
-        elif schema_info.get("type") == "single":
+                lines.append(f"{pad}rtnval = items")
+        else:
             schema = schema_info.get("schema", {})
-            data_type = self._schema_to_type(schema)
-
-            # Check if this is a custom SchemaObject type (has $ref) or primitive
-            if "$ref" in schema:
-                # Custom type with from_dict method
-                lines.append(f"        if {no_content_guard}:")
-                lines.append("            rtnobj = None")
-                lines.append("        else:")
-                lines.append("            raw_data = resp.json()")
-                lines.append(f"            rtnobj = {data_type}.from_dict(raw_data)")
-                lines.append("        return rtnobj")
+            if self._schema_resolves_to_class(schema):
+                # Only a component emitted as a SchemaObject class has from_dict
+                class_name = self._safe_pascal(schema["$ref"].split("/")[-1])
+                lines.append(f"{pad}rtnval = {class_name}.from_dict(raw_data)")
             else:
-                # Primitive type or Dict[str, Any] - return directly or use _parse_item
-                lines.append(f"        if {no_content_guard}:")
-                lines.append("            rtnval = None")
-                lines.append("        else:")
-                lines.append("            raw_data = resp.json()")
-                lines.append(f"            rtnval = self._parse_item(raw_data, {data_type})")
-                lines.append("        return rtnval")
+                # Primitive type, Dict[str, Any] or a component that is not emitted as a class
+                data_type = self._schema_to_type(schema)
+                lines.append(f"{pad}rtnval = self._parse_item(raw_data, {data_type})")
 
         return lines
 
@@ -1121,6 +1432,20 @@ class RestClientGenerator:
             names = type_name
         return f"from {module_name} import {names}"
 
+    def _is_paging_parameter(self, param: ParameterSpec) -> bool:
+        """
+            Determine whether a query parameter is one of the paging parameters ('page', 'per_page'), which
+            keep their spec defaults on generated paged methods.
+
+            :param param: The parameter.
+
+            :returns: True for a paging parameter.
+        """
+        page_params = self._pagination_hints.get("detection_rules", {}).get(
+            "query_parameters", {}).get("parameters", ["page", "per_page"])
+        rtnval = param.location == "query" and param.name in page_params
+        return rtnval
+
     def _is_paginated_operation(self, op: OperationSpec) -> bool:
         """
             Determine if an operation returns paginated results.
@@ -1142,9 +1467,28 @@ class RestClientGenerator:
             "query_parameters", {}).get("parameters", ["page", "per_page"])
         
         has_page_params = any(pp in param_names for pp in page_params)
+
+        # A declared 'Link' response header is pagination evidence too (rel="next" carries the next page)
+        rtnval = has_page_params or self._declares_link_header(op.responses)
         
-        return has_page_params
+        return rtnval
     
+    def _list_has_accepted_status(self, op: OperationSpec) -> bool:
+        """
+            Determine whether a list operation also declares '202 Accepted' as success for a response that
+            is not its list, meaning the result is not available yet.
+
+            :param op: The operation.
+
+            :returns: True when the generated method must answer a 202 with None.
+        """
+        rtnval = False
+        schema_info = op.response_schema_info
+        if schema_info and schema_info.get("type") == "list" and schema_info.get("status") != 202:
+            if 202 in self._expected_status_codes(op.responses):
+                rtnval = True
+        return rtnval
+
     def _load_api_hints(self) -> Dict[str, Any]:
         """
             Load API hints configuration. This is a dictionary keyed by API path
@@ -1171,6 +1515,24 @@ class RestClientGenerator:
                 loaded = yaml.safe_load(hf)
             normalized = self._normalize_api_hints(loaded)
             self._merge_api_hints(hints, normalized)
+
+        return hints
+
+    def _load_pagination_hints(self) -> Dict[str, Any]:
+        """
+            Load the pagination hints: the defaults, updated from a 'pagination-hints.json' file next to the
+            spec file when there is one.
+
+            :returns: The pagination hints.
+        """
+        hints: Dict[str, Any] = json.loads(json.dumps(self.DEFAULT_PAGINATION_DETECTION_HINTS))
+
+        json_file = self._spec_path.parent / "pagination-hints.json"
+        if json_file.exists():
+            with open(json_file, "r", encoding="utf-8") as hf:
+                loaded = json.load(hf)
+            for section in ("detection_rules", "default_parameters"):
+                hints.setdefault(section, {}).update(loaded.get(section, {}) or {})
 
         return hints
 
@@ -1256,6 +1618,22 @@ class RestClientGenerator:
         archetype = str(archetype).strip().lower()
         return archetype
 
+    def _operation_server_url(self, op_desc: Dict[str, Any]) -> Optional[str]:
+        """
+            Return the absolute URL of an operation-level 'servers' override (for example an upload host).
+
+            :param op_desc: The operation description.
+
+            :returns: The server URL without a trailing '/', or None when the operation has no usable override.
+        """
+        rtnval = None
+        servers = op_desc.get("servers") or []
+        if servers and isinstance(servers[0], dict):
+            url = (servers[0].get("url") or "").rstrip("/")
+            if (url.startswith("https://") or url.startswith("http://")) and "{" not in url:
+                rtnval = url
+        return rtnval
+
     def _order_schema_definitions(self, schemas: List[Tuple[str, TypeSpec]]) -> List[Tuple[str, TypeSpec]]:
         """
             Order schema definitions so dependent types in the same module are defined first.
@@ -1323,6 +1701,16 @@ class RestClientGenerator:
                 parameters = self._collect_parameters(
                     path_level_params, op_desc.get("parameters", [])
                 )
+
+                # Path parameters whose value is a '/'-separated path are named by MULTI_SEGMENT_PARAMETER_NAMES,
+                # the api hints ("multi-segment-parameters": [...]) or an 'x-multi-segment: true' extension.
+                multi_segment_names = list(method_hints.get("multi-segment-parameters", []) or [])
+                multi_segment_names.extend(self.MULTI_SEGMENT_PARAMETER_NAMES)
+                for param in parameters:
+                    if param.location == "path" and param.name in multi_segment_names:
+                        param.multi_segment = True
+
+                server_url = self._operation_server_url(op_desc)
                 
                 # Extract response schema information
                 response_schema_info = self._extract_response_schema_info(responses)
@@ -1345,9 +1733,33 @@ class RestClientGenerator:
                     external_docs=external_docs,
                     response_schema_info=response_schema_info,
                     archetype=archetype,
+                    server_url=server_url,
                 )
                 self._groups.setdefault(group_name, []).append(op)
         return
+
+    def _raw_response_is_text(self, op: OperationSpec) -> bool:
+        """
+            Determine whether the raw (non-JSON) success response of an operation is text.
+
+            :param op: The operation.
+
+            :returns: True when every declared success media type is 'text/*'.
+        """
+        media_types = self._success_media_types(op)
+        rtnval = len(media_types) > 0 and all([media_type.startswith("text/") for media_type in media_types])
+        return rtnval
+
+    def _redirect_status_codes(self, responses: Dict[str, Any]) -> List[int]:
+        """
+            Return the declared 3xx status codes of an operation.
+
+            :param responses: The operation's responses.
+
+            :returns: The sorted 3xx codes.
+        """
+        rtnval = sorted([int(code) for code in responses.keys() if code.isdigit() and 300 <= int(code) < 400])
+        return rtnval
 
     def _resolve_ref(self, ref_path: str):
         if not ref_path.startswith("#/"):
@@ -1359,6 +1771,31 @@ class RestClientGenerator:
         for segment in segments:
             obj = obj[segment]
         return obj
+
+    def _response_kind(self, op: OperationSpec) -> str:
+        """
+            Classify how an operation's success response is consumed.
+
+            :param op: The operation.
+
+            :returns: 'event-stream' for a text/event-stream response, 'redirect' when the operation only
+                      declares a redirect (e.g. a 302 to a download URL), 'raw' when the success responses
+                      declare only non-JSON media types, otherwise 'json'.
+        """
+        media_types = self._success_media_types(op)
+        declared_success = [code for code in op.responses.keys() if code.isdigit() and 200 <= int(code) < 300]
+
+        if "text/event-stream" in media_types:
+            rtnval = "event-stream"
+        elif len(declared_success) == 0 and len(self._redirect_status_codes(op.responses)) > 0:
+            rtnval = "redirect"
+        elif op.response_schema_info is None and len(media_types) > 0 and not any(
+                [media_type == "application/json" or media_type.endswith("+json") for media_type in media_types]):
+            rtnval = "raw"
+        else:
+            rtnval = "json"
+
+        return rtnval
 
     def _safe_snake(self, name: str) -> str:
         snake = re.sub(r"[^0-9a-zA-Z]+", "_", name).strip("_").lower()
@@ -1391,6 +1828,23 @@ class RestClientGenerator:
             return False
 
         return True
+
+    def _schema_resolves_to_class(self, schema: Dict[str, Any]) -> bool:
+        """
+            Determine whether a schema is a reference to a component that is emitted as a SchemaObject class
+            (and therefore has from_dict / to_dict).
+
+            :param schema: The schema.
+
+            :returns: True for a reference to a generated class.
+        """
+        rtnval = False
+        if "$ref" in schema:
+            schema_name = schema["$ref"].split("/")[-1]
+            type_spec = self._schema_types.get(schema_name)
+            if type_spec is not None and self._schema_can_generate_class(type_spec.schema):
+                rtnval = True
+        return rtnval
 
     def _schema_to_type(self, schema: Dict[str, Any], nullable: bool = False, refs_seen: Optional[set] = None, use_forward_refs: bool = False) -> str:
         """
@@ -1429,15 +1883,26 @@ class RestClientGenerator:
         # Handle oneOf/anyOf (use Union)
         if "oneOf" in schema or "anyOf" in schema:
             variants = schema.get("oneOf") or schema.get("anyOf") or []
-            types = [self._schema_to_type(v, False, refs_seen, use_forward_refs) for v in variants]
-            union_type = f"Union[{', '.join(types)}]"
+            types: List[str] = []
+            for variant in variants:
+                variant_type = self._schema_to_type(variant, False, refs_seen, use_forward_refs)
+                if variant_type not in types:
+                    types.append(variant_type)
+            if len(types) == 1:
+                union_type = types[0]
+            else:
+                union_type = f"Union[{', '.join(types)}]"
             if is_nullable:
                 return f"Optional[{union_type}]"
             return union_type
         
         schema_type = schema.get("type", "any")
         
-        if schema_type == "integer":
+        if schema_type in ("any", "object") and (
+                "allOf" in schema or "properties" in schema or "additionalProperties" in schema):
+            # allOf compositions and objects declared without a 'type' are mappings
+            base_type = "Dict[str, Any]"
+        elif schema_type == "integer":
             base_type = "int"
         elif schema_type == "number":
             base_type = "float"
@@ -1455,6 +1920,47 @@ class RestClientGenerator:
         if is_nullable:
             return f"Optional[{base_type}]"
         return base_type
+
+    def _spec_base_path(self) -> str:
+        """
+            Return the path of the spec's first server URL (for example '/api/v1' of
+            'https://{host}/api/v1'), with server variables replaced by their defaults.
+
+            :returns: The base path without a trailing '/', or '' when the server URL has no path.
+        """
+        rtnval = ""
+        servers = self._spec.get("servers") or []
+        if servers and isinstance(servers[0], dict):
+            url = servers[0].get("url", "") or ""
+            if "://" in url:
+                path = urlsplit(url).path
+            else:
+                path = url
+            variables = servers[0].get("variables", {}) or {}
+            for var_name, var_desc in variables.items():
+                if isinstance(var_desc, dict) and "default" in var_desc:
+                    path = path.replace("{" + var_name + "}", str(var_desc["default"]))
+            rtnval = path.rstrip("/")
+        return rtnval
+
+    def _success_media_types(self, op: OperationSpec) -> List[str]:
+        """
+            Return the media types declared by an operation's success (2xx) responses.
+
+            :param op: The operation.
+
+            :returns: Lower-case media types without parameters, in response order.
+        """
+        rtnval: List[str] = []
+        for code_str in sorted(op.responses.keys()):
+            if not (code_str.isdigit() and 200 <= int(code_str) < 300):
+                continue
+            response_desc = self._dereference_response(op.responses[code_str])
+            for media_type in (response_desc.get("content") or {}).keys():
+                base_type = media_type.split(";")[0].strip().lower()
+                if base_type not in rtnval:
+                    rtnval.append(base_type)
+        return rtnval
 
     def _write_file(self, path: Path, content: str):
         path.write_text(content, encoding="utf-8")

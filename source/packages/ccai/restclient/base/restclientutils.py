@@ -51,12 +51,14 @@ def convert_to_foundation_datatype(val) -> dict:
 
     dval = None
 
-    if dataclasses.is_dataclass(val):
+    if dataclasses.is_dataclass(val) and not isinstance(val, type):
         dval = dataclasses.asdict(val)
     elif hasattr(val, "as_dict"):
         dval = val.as_dict()
-    elif isinstance(val, str) or isinstance(val, int) or isinstance(val, dict):
+    elif val is None or isinstance(val, (str, bool, int, float)):
         dval = val
+    elif isinstance(val, dict):
+        dval = { key: convert_to_foundation_datatype(item) for key, item in val.items() }
     elif isinstance(val, list) or isinstance(val, tuple):
         dval = [ convert_to_foundation_datatype(item) for item in val ]
     else:

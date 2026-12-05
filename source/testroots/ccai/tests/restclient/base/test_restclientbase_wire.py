@@ -19,18 +19,26 @@ from typing import Any, Dict, List, Optional, Union
 
 from http import HTTPStatus
 
+import requests
+
 from requests import Response
+from urllib3.exceptions import MaxRetryError, NewConnectionError
 
 from ccai import testbase
 
 from ccai.errors.exceptions import (
     HttpForbiddenError,
     HttpNotFoundError,
+    HttpOtherCodeError,
+    HttpUnAuthorizedError,
     HttpUnprocessableContentError,
+    SemanticError,
 )
 
-from ccai.restclient.base.aspectsrest import AspectsRest
+from ccai.restclient.base.aspectsrest import ActionPattern, AspectsRest
 from ccai.restclient.base.restclientbase import RestClientBase
+from ccai.restclient.base.schemafield import Field
+from ccai.restclient.base.schemaobject import SchemaObject
 
 from ccai.testshared.restclient.fakesession import FakeSession, assert_call
 
@@ -246,10 +254,16 @@ def test_perform_call_maps_422_to_unprocessable_content_with_validation_body():
 
 
 def test_perform_call_maps_403_rate_limit_to_forbidden():
+    # A 403 makes the client re-authenticate once (MYT-436), so the client
+    # re-authenticates onto a second fake transport rather than the network;
+    # the 403 that persists after the fresh login is the one mapped.
     rate_limit_body = {"message": "API rate limit exceeded for 203.0.113.7."}
     rate_limit_headers = {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "1700000000"}
     session = FakeSession([(403, rate_limit_body, rate_limit_headers)])
-    client = _make_client(session)
+    fresh = FakeSession([(403, rate_limit_body, rate_limit_headers)])
+    client = _ReauthenticatingClient(host=HOST, credential=_CredentialStub(), scheme="https")
+    client._session = session
+    client.replacement_session = fresh
 
     error: Optional[BaseException] = None
     try:
@@ -259,4 +273,397 @@ def test_perform_call_maps_403_rate_limit_to_forbidden():
 
     testbase.assert_equal(error is not None, True)
     testbase.assert_equal("API rate limit exceeded" in str(error), True)
+    testbase.assert_equal(client.auth_calls, 1)
+    return
+
+
+def _fast_aspects(**kwargs) -> AspectsRest:
+    """
+        Aspects with tiny intervals so retry loops finish quickly.
+    """
+    values = dict(completion_interval=0, completion_timeout=2)
+    values.update(kwargs)
+    rtnval = AspectsRest(**values)
+    return rtnval
+
+
+# -------------------------------------------------------------------------
+# MYT-436: a 401/403 *response* re-authenticates once and re-sends the call
+# -------------------------------------------------------------------------
+
+def _reauth_on_status(status: int, aspects: Optional[AspectsRest] = None):
+    expired = FakeSession([(status, {"message": "session expired"}, {})])
+    fresh = FakeSession([(200, {"ok": True}, {})])
+    client = _ReauthenticatingClient(host=HOST, credential=_CredentialStub(), scheme="https")
+    client._session = expired
+    client.replacement_session = fresh
+
+    resp = _perform(client, leaf="/user", aspects=aspects)
+
+    testbase.assert_equal(client.auth_calls, 1)
+    testbase.assert_equal(resp.json(), {"ok": True})
+    testbase.assert_equal(len(expired.calls), 1)
+    testbase.assert_equal(len(fresh.calls), 1)
+    return
+
+
+def test_myt436_single_call_reauthenticates_after_403_response():
+    _reauth_on_status(HTTPStatus.FORBIDDEN)
+    return
+
+
+def test_myt436_single_call_reauthenticates_after_401_response():
+    _reauth_on_status(HTTPStatus.UNAUTHORIZED)
+    return
+
+
+def test_myt436_every_status_checking_pattern_reauthenticates():
+    # DO_WHILE_SUCCESS returns the last response, which is the allowed 500 that ends the loop.
+    expected_last_status = {
+        ActionPattern.SINGLE_CONNECTED_CALL: 200,
+        ActionPattern.DO_UNTIL_SUCCESS: 200,
+        ActionPattern.DO_WHILE_SUCCESS: 500,
+    }
+    for pattern, last_status in expected_last_status.items():
+        expired = FakeSession([(401, {"message": "session expired"}, {})])
+        fresh = FakeSession([(200, {"ok": True}, {}), (500, {"message": "stop"}, {})])
+        client = _ReauthenticatingClient(host=HOST, credential=_CredentialStub(), scheme="https")
+        client._session = expired
+        client.replacement_session = fresh
+        aspects = _fast_aspects(action_pattern=pattern, allowed_error_codes=(500,))
+
+        resp = _perform(client, leaf="/user", aspects=aspects)
+
+        testbase.assert_equal(client.auth_calls, 1)
+        testbase.assert_equal(len(expired.calls), 1)
+        testbase.assert_equal(fresh.calls[0].path, "/user")
+        testbase.assert_equal(resp.status_code, last_status)
+    return
+
+
+def test_myt436_reauthenticates_only_once():
+    expired = FakeSession([(401, {"message": "session expired"}, {})])
+    fresh = FakeSession([(401, {"message": "bad credential"}, {})])
+    client = _ReauthenticatingClient(host=HOST, credential=_CredentialStub(), scheme="https")
+    client._session = expired
+    client.replacement_session = fresh
+
+    with testbase.raises(HttpUnAuthorizedError):
+        _perform(client, leaf="/user")
+
+    testbase.assert_equal(client.auth_calls, 1)
+    return
+
+
+def test_myt436_no_reauthentication_for_an_aspects_session_or_an_expected_status():
+    # The session supplied through the aspects is the caller's: it is never replaced.
+    aspects_session = FakeSession([(403, {"message": "forbidden"}, {})])
+    client = _ReauthenticatingClient(host=HOST, credential=_CredentialStub(), scheme="https")
+    with testbase.raises(HttpForbiddenError):
+        _perform(client, leaf="/user", aspects=AspectsRest(session=aspects_session))
+    testbase.assert_equal(client.auth_calls, 0)
+
+    # A 403 the caller expects is a result, not an expired session.
+    session = FakeSession([(403, {"message": "forbidden"}, {})])
+    client = _ReauthenticatingClient(host=HOST, credential=_CredentialStub(), scheme="https")
+    client._session = session
+    resp = _perform(client, leaf="/user", exp_status=[200, 403])
+    testbase.assert_equal(resp.status_code, 403)
+    testbase.assert_equal(client.auth_calls, 0)
+    return
+
+
+# -------------------------------------------------------------------------
+# MYT-437 / D31: the caller's aspects decide which send failures are retried;
+# the default aspects allow only connect-phase failures
+# -------------------------------------------------------------------------
+
+_RETRYING_PATTERNS = (ActionPattern.SINGLE_CONNECTED_CALL, ActionPattern.DO_UNTIL_SUCCESS)
+
+
+def _refused() -> requests.exceptions.ConnectionError:
+    rtnval = requests.exceptions.ConnectionError(
+        MaxRetryError(None, "/items", NewConnectionError(None, "Connection refused")))
+    return rtnval
+
+
+def test_myt437_default_aspects_do_not_resend_post_after_read_timeout():
+    for pattern in _RETRYING_PATTERNS:
+        session = FakeSession([
+            requests.exceptions.ReadTimeout("read timed out"),
+            (201, {"id": 1}, {}),
+            (201, {"id": 2}, {}),
+        ])
+        client = _make_client(session)
+        aspects = _fast_aspects(action_pattern=pattern)
+
+        with testbase.raises(requests.exceptions.ReadTimeout):
+            _perform(client, leaf="/items", method="POST", body={"name": "x"}, exp_status=201, aspects=aspects)
+
+        testbase.assert_equal(len(session.calls), 1)
+    return
+
+
+def test_myt437_default_aspects_do_not_resend_after_connection_reset():
+    for pattern in _RETRYING_PATTERNS:
+        reset = requests.exceptions.ConnectionError(ConnectionResetError(104, "Connection reset by peer"))
+        session = FakeSession([reset, (201, {"id": 1}, {})])
+        client = _make_client(session)
+        aspects = _fast_aspects(action_pattern=pattern)
+
+        with testbase.raises(requests.exceptions.ConnectionError):
+            _perform(client, leaf="/items", method="POST", body={"name": "x"}, exp_status=201, aspects=aspects)
+
+        testbase.assert_equal(len(session.calls), 1)
+    return
+
+
+def test_myt437_default_aspects_do_not_retry_programming_errors():
+    for pattern in _RETRYING_PATTERNS:
+        session = FakeSession([(200, {}, {})])
+        client = _make_client(session)
+        aspects = _fast_aspects(action_pattern=pattern, completion_timeout=0.2, completion_interval=0.01)
+
+        # A set is not JSON serialisable: requests raises TypeError in prepare.
+        with testbase.raises(TypeError):
+            _perform(client, leaf="/items", method="POST", body={"tags": {"a"}}, aspects=aspects)
+    return
+
+
+def test_myt437_default_aspects_retry_connect_phase_failures():
+    for pattern in _RETRYING_PATTERNS:
+        session = FakeSession([
+            requests.exceptions.ConnectTimeout("connect timed out"),
+            _refused(),
+            (200, {"ok": True}, {}),
+        ])
+        client = _make_client(session)
+        aspects = _fast_aspects(action_pattern=pattern)
+
+        resp = _perform(client, leaf="/items", aspects=aspects)
+
+        testbase.assert_equal(resp.json(), {"ok": True})
+        testbase.assert_equal(len(session.calls), 3)
+    return
+
+
+def test_myt437_caller_aspects_widen_the_retry_set():
+    class _TransportDown(Exception):
+        pass
+
+    for pattern in _RETRYING_PATTERNS:
+        # By exception type: an idempotent caller allows re-sending after a read timeout.
+        session = FakeSession([
+            requests.exceptions.ReadTimeout("read timed out"),
+            _TransportDown("transport down"),
+            (200, {"ok": True}, {}),
+        ])
+        client = _make_client(session)
+        aspects = _fast_aspects(action_pattern=pattern,
+                                allowed_connection_exceptions=(requests.exceptions.ReadTimeout, _TransportDown))
+
+        resp = _perform(client, leaf="/items", aspects=aspects)
+
+        testbase.assert_equal(resp.json(), {"ok": True})
+        testbase.assert_equal(len(session.calls), 3)
+
+        # By predicate: a caller-supplied filter replaces the connect-phase default.
+        session = FakeSession([RuntimeError("flaky proxy"), (200, {"ok": True}, {})])
+        client = _make_client(session)
+        aspects = _fast_aspects(action_pattern=pattern,
+                                connection_exception_filter=lambda exc: "flaky" in str(exc))
+
+        resp = _perform(client, leaf="/items", aspects=aspects)
+
+        testbase.assert_equal(resp.json(), {"ok": True})
+        testbase.assert_equal(len(session.calls), 2)
+    return
+
+
+def test_myt437_caller_aspects_narrow_the_retry_set():
+    for pattern in _RETRYING_PATTERNS:
+        session = FakeSession([requests.exceptions.ConnectTimeout("connect timed out"), (200, {"ok": True}, {})])
+        client = _make_client(session)
+        aspects = _fast_aspects(action_pattern=pattern, allowed_connection_exceptions=(),
+                                connection_exception_filter=None)
+
+        with testbase.raises(requests.exceptions.ConnectTimeout):
+            _perform(client, leaf="/items", aspects=aspects)
+
+        testbase.assert_equal(len(session.calls), 1)
+    return
+
+
+def test_d31_stopping_patterns_end_only_on_allowed_connection_failures():
+    for pattern in (ActionPattern.DO_WHILE_SUCCESS, ActionPattern.DO_UNTIL_CONNECTION_FAILURE):
+        # An allowed connection failure ends the loop and the last response is returned.
+        session = FakeSession([(200, {"n": 1}, {}), _refused()])
+        client = _make_client(session)
+        resp = _perform(client, leaf="/items", aspects=_fast_aspects(action_pattern=pattern))
+        testbase.assert_equal(resp.json(), {"n": 1})
+
+        # Any other exception propagates instead of being taken for the end of the loop.
+        session = FakeSession([(200, {"n": 1}, {}), requests.exceptions.ReadTimeout("read timed out")])
+        client = _make_client(session)
+        with testbase.raises(requests.exceptions.ReadTimeout):
+            _perform(client, leaf="/items", aspects=_fast_aspects(action_pattern=pattern))
+    return
+
+
+def test_d31_until_success_does_not_keep_resending_after_a_failed_reauthentication():
+    class _ForbiddenSession(FakeSession):
+        def send(self, prepared_request, **kwargs):
+            super().send(prepared_request, **kwargs)
+            raise HttpForbiddenError("credential rejected")
+
+    first = _ForbiddenSession([(200, {}, {})])
+    second = _ForbiddenSession([(200, {}, {})])
+    client = _ReauthenticatingClient(host=HOST, credential=_CredentialStub(), scheme="https")
+    client._session = first
+    client.replacement_session = second
+
+    with testbase.raises(HttpForbiddenError):
+        _perform(client, leaf="/user", aspects=_fast_aspects(action_pattern=ActionPattern.DO_UNTIL_SUCCESS))
+
+    testbase.assert_equal(client.auth_calls, 1)
+    testbase.assert_equal(len(second.calls), 1)
+    return
+
+
+def test_d31_reauthentication_is_controlled_by_aspects():
+    session = FakeSession([(401, {"message": "session expired"}, {})])
+    client = _ReauthenticatingClient(host=HOST, credential=_CredentialStub(), scheme="https")
+    client._session = session
+
+    with testbase.raises(HttpUnAuthorizedError):
+        _perform(client, leaf="/user", aspects=AspectsRest(reauthenticate=False))
+
+    testbase.assert_equal(client.auth_calls, 0)
+    return
+
+
+# -------------------------------------------------------------------------
+# MYT-775: a status outside exp_status but below 300 is not a success
+# -------------------------------------------------------------------------
+
+def test_myt775_unexpected_2xx_status_raises():
+    session = FakeSession([(204, None, {})])
+    client = _make_client(session)
+
+    with testbase.raises(HttpOtherCodeError):
+        _perform(client, leaf="/items/1", exp_status=[200])
+    return
+
+
+def test_myt775_unexpected_2xx_status_raises_for_until_success():
+    session = FakeSession([(204, None, {})])
+    client = _make_client(session)
+    aspects = _fast_aspects(action_pattern=ActionPattern.DO_UNTIL_SUCCESS)
+
+    with testbase.raises(HttpOtherCodeError):
+        _perform(client, leaf="/items/1", exp_status=[200], aspects=aspects)
+
+    testbase.assert_equal(len(session.calls), 1)
+    return
+
+
+# -------------------------------------------------------------------------
+# MYT-776: retry_logging_interval=0 means "do not log retries"
+# -------------------------------------------------------------------------
+
+def test_myt776_retry_logging_interval_zero_does_not_crash_retry():
+    session = FakeSession([
+        requests.exceptions.ConnectTimeout("connect timed out"),
+        (200, {"ok": True}, {}),
+    ])
+    client = _make_client(session)
+    aspects = _fast_aspects(action_pattern=ActionPattern.SINGLE_CONNECTED_CALL, retry_logging_interval=0)
+
+    resp = _perform(client, leaf="/items", aspects=aspects)
+
+    testbase.assert_equal(resp.json(), {"ok": True})
+    return
+
+
+# -------------------------------------------------------------------------
+# perform_call request options used by generated methods (D14)
+# -------------------------------------------------------------------------
+
+class _Labels(SchemaObject):
+    names = Field(List[str], required=True)
+
+
+def test_perform_call_serialises_a_schemaobject_body():
+    session = FakeSession([(200, {}, {})])
+    client = _make_client(session)
+
+    _perform(client, leaf="/labels", method="PUT", body=_Labels(names=["bug"]))
+
+    testbase.assert_equal(session.last_call.body, {"names": ["bug"]})
+    return
+
+
+def test_perform_call_sends_a_raw_data_body():
+    session = FakeSession([(201, {"id": 1}, {})])
+    client = _make_client(session)
+
+    client.perform_call(leaf="/assets", method="POST", params=None, body=None, exp_status=201,
+                        headers={"Content-Type": "application/octet-stream"}, context_msg=None, aspects=None,
+                        data=b"\x00\x01asset")
+
+    call = session.last_call
+    testbase.assert_equal(call.body, b"\x00\x01asset")
+    testbase.assert_equal(call.headers["Content-Type"], "application/octet-stream")
+    return
+
+
+def test_perform_call_rejects_both_a_json_and_a_raw_body():
+    client = _make_client(FakeSession([]))
+
+    with testbase.raises(SemanticError):
+        client.perform_call(leaf="/assets", method="POST", params=None, body={"a": 1}, exp_status=201,
+                            context_msg=None, aspects=None, data=b"x")
+    return
+
+
+def test_perform_call_can_return_a_redirect_instead_of_following_it():
+    location = "https://codeload.example.test/octo/hello/zip/main"
+    session = FakeSession([(302, None, {"Location": location})])
+    client = _make_client(session)
+
+    resp = client.perform_call(leaf="/repos/octo/hello/zipball/main", method="GET", params=None, body=None,
+                               exp_status=[200, 302], context_msg=None, aspects=None, allow_redirects=False)
+
+    testbase.assert_equal(resp.headers["Location"], location)
+    testbase.assert_equal(session.last_call.extra, {"allow_redirects": False})
+    return
+
+
+def test_perform_call_passes_stream_and_keeps_default_send_options_implicit():
+    session = FakeSession([(200, b"event: x\ndata: 1\n\n", {"Content-Type": "text/event-stream"}),
+                           (200, {}, {})])
+    client = _make_client(session)
+
+    client.perform_call(leaf="/events", method="GET", params=None, body=None, exp_status=200,
+                        context_msg=None, aspects=None, stream=True)
+    testbase.assert_equal(session.last_call.extra, {"stream": True})
+
+    _perform(client, leaf="/plain")
+    testbase.assert_equal(session.last_call.extra, {})
+    return
+
+
+def test_perform_call_inserts_base_path_and_passes_absolute_leaves_through():
+    class _VersionedClient(RestClientBase):
+        BASE_PATH = "/api/v1"
+
+    session = FakeSession([(200, {}, {}), (201, {}, {})])
+    client = _VersionedClient(host=HOST, credential=_CredentialStub(), scheme="https")
+    client._session = session
+
+    _perform(client, leaf="/runs/run-1")
+    testbase.assert_equal(session.last_call.url, "https://api.example.test/api/v1/runs/run-1")
+
+    _perform(client, leaf="https://uploads.example.test/assets", method="POST", exp_status=201)
+    testbase.assert_equal(session.last_call.url, "https://uploads.example.test/assets")
     return

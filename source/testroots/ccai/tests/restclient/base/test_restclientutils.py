@@ -77,3 +77,15 @@ def test_convert_to_foundation_datatype_raises_for_unknown_type():
         msg_index = str(error).find("Unable to convert value of type=")
         testbase.assert_equal(msg_index >= 0, True)
     return
+
+
+def test_myt778_convert_accepts_float_and_none():
+    testbase.assert_equal(convert_to_foundation_datatype([1.5, None, True]), [1.5, None, True])
+    testbase.assert_equal(convert_to_foundation_datatype(None), None)
+    return
+
+
+def test_myt778_convert_recurses_into_dict_values():
+    found = convert_to_foundation_datatype({"origin": _SampleData(alpha="one", beta=2), "tags": [_AsDict("x")]})
+    testbase.assert_equal(found, {"origin": {"alpha": "one", "beta": 2}, "tags": [{"value": "x"}]})
+    return
