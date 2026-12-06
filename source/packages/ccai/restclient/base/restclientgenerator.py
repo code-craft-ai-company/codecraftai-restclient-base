@@ -1356,6 +1356,10 @@ class RestClientGenerator:
     def _generate_type_class(self, type_spec: TypeSpec) -> List[str]:
         """
             Generate a class that inherits from SchemaObject using Field descriptors.
+
+            Each property becomes a ``Field`` named by its sanitised Python name.  When that name
+            differs from the JSON key, the ``Field`` carries ``wire_name='<json key>'`` so the key
+            round-trips through ``from_dict`` and ``to_dict`` (MYT-787).
         """
         lines: List[str] = []
         schema = type_spec.schema
@@ -1394,7 +1398,11 @@ class RestClientGenerator:
                 field_parts.append("required=True")
             if description:
                 field_parts.append(f'description="{description}"')
-            
+            # A JSON key that is not its own Python name ('_links', 'usageItems', 'from', '@odata.type')
+            # keeps its key on the wire through wire_name, so from_dict reads it and to_dict writes it.
+            if attr_name != field_name:
+                field_parts.append(f"wire_name={field_name!r}")
+
             field_def = f"    {attr_name} = Field({', '.join(field_parts)})"
             lines.append(field_def)
         

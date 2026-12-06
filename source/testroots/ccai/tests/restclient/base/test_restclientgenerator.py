@@ -7,7 +7,7 @@
         and what it puts on the wire and returns is asserted.  The fixture
         carries one operation per generator-rooted defect fixed for the
         generated GitHub and Pychestrate clients (MYT-438, 777, 230, 237, 783,
-        099, 095, 096, 439, 440, 441, 871, 442, 450, 451, 605, 884, 870).
+        099, 095, 096, 439, 440, 441, 871, 442, 450, 451, 605, 884, 870, 787).
 
     .. moduleauthor:: Myron Walker <myron.walker@gmail.com>
 """
@@ -207,6 +207,13 @@ FIXTURE_SPEC: Dict[str, Any] = {
                 "responses": {"200": {"description": "Stream", "content": {"text/event-stream": {"schema": {"type": "string"}}}}},
             },
         },
+        "/repos/{owner}/{repo}/branches/{branch}": {
+            "get": {
+                "operationId": "repos/get-branch", "tags": ["repos"],
+                "parameters": [_path_param("owner"), _path_param("repo"), _path_param("branch")],
+                "responses": {"200": _json_response(_ref("branch-with-protection"))},
+            },
+        },
         "/runs": {
             "post": {
                 "operationId": "runs/create", "tags": ["runs"],
@@ -224,6 +231,19 @@ FIXTURE_SPEC: Dict[str, Any] = {
             "git-ref": {"type": "object", "properties": {"ref": {"type": "string"}}},
             "job": {"type": "object", "properties": {"id": {"type": "integer"}}},
             "job-queued": {"type": "object", "properties": {"queue_position": {"type": "integer"}}},
+            "branch-with-protection": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string"},
+                    "_links": {"type": "object", "additionalProperties": {"type": "string"}},
+                    "usageItems": {"type": "array", "items": {"type": "string"}},
+                    "from": {"type": "string"},
+                    "@odata.type": {"type": "string"},
+                    "2fa": {"type": "boolean"},
+                    "it's": {"type": "string"},
+                },
+                "required": ["name", "_links"],
+            },
             "ruleset-version": {"allOf": [_ref("job"), {"type": "object", "properties": {"state": {"type": "object"}}}]},
         },
         "responses": {
@@ -558,6 +578,50 @@ def test_myt870_link_header_operation_returns_a_paged_list():
 
     second = client.repos.fetch_page_by_url(first.links["next"].url, item_type=type(first[0]))
     testbase.assert_equal([item.ref for item in second], ["refs/tags/v2"])
+    return
+
+
+# -------------------------------------------------------------------------
+# Wire names (MYT-787)
+# -------------------------------------------------------------------------
+
+def test_myt787_renamed_properties_carry_their_json_key_as_wire_name():
+    source = _generated_source(os.path.join("schemas", "repos.py"))
+
+    testbase.assert_equal("    name = Field(str, required=True)\n" in source, True)
+    testbase.assert_equal("    links = Field(Dict[str, Any], required=True, wire_name='_links')\n" in source, True)
+    testbase.assert_equal("    usageitems = Field(List[str], wire_name='usageItems')\n" in source, True)
+    testbase.assert_equal("    op_from = Field(str, wire_name='from')\n" in source, True)
+    testbase.assert_equal("    odata_type = Field(str, wire_name='@odata.type')\n" in source, True)
+    testbase.assert_equal("    op_2fa = Field(bool, wire_name='2fa')\n" in source, True)
+    testbase.assert_equal("    it_s = Field(str, wire_name=\"it's\")\n" in source, True)
+    # A property whose key is already its Python name gets no wire_name.
+    testbase.assert_equal("    ref = Field(str)\n" in source, True)
+    return
+
+
+def test_myt787_renamed_properties_round_trip_through_the_generated_model():
+    payload = {
+        "name": "main",
+        "_links": {"self": "https://api.example.test/branches/main", "html": "https://example.test/main"},
+        "usageItems": ["a", "b"],
+        "from": "old-name",
+        "@odata.type": "#branch",
+        "2fa": True,
+        "it's": "quoted",
+    }
+    client, session = _make_client([(200, payload, {})])
+
+    branch = client.repos.get_branch("octo", "hello", "main")
+
+    testbase.assert_equal(type(branch).__name__, "BranchWithProtection")
+    testbase.assert_equal(branch.links, payload["_links"])
+    testbase.assert_equal(branch.usageitems, ["a", "b"])
+    testbase.assert_equal(branch.op_from, "old-name")
+    testbase.assert_equal(branch.odata_type, "#branch")
+    testbase.assert_equal(branch.op_2fa, True)
+    testbase.assert_equal(branch.it_s, "quoted")
+    testbase.assert_equal(branch.to_dict(), payload)
     return
 
 

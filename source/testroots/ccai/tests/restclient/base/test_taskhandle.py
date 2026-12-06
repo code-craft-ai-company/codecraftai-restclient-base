@@ -31,7 +31,8 @@ from ccai import testbase
 from ccai.testbase.properties import given
 from ccai.testbase.properties import strategies as st
 
-from ccai.errors.exceptions import HttpInternalServerError, SemanticError
+from ccai.errors.exceptions import HttpInternalServerError, HttpServiceUnavailableError, SemanticError
+from ccai.errors.raising import retry_after_seconds
 
 from ccai.interfaces.itaskhandle import TaskState as CanonicalTaskState
 
@@ -477,6 +478,25 @@ def test_myt779_taskhandle_status_error_is_not_read_as_a_task_state():
         handle.wait(aspects=aspects)
 
     testbase.assert_equal(handle.is_done(), False)
+    return
+
+
+def test_d55_taskhandle_status_error_keeps_the_body_out_of_the_message():
+    session = FakeSession([(503, {"message": "secret-poll-body"}, {"Retry-After": "7"})])
+    handle = _make_handle(session, task_id="t-3")
+
+    error: Optional[BaseException] = None
+    try:
+        handle._fetch_status(aspects=AspectsRest())
+    except HttpServiceUnavailableError as suerr:
+        error = suerr
+
+    testbase.assert_equal(error is not None, True)
+    testbase.assert_equal("code=503" in str(error), True)
+    testbase.assert_equal("secret-poll-body" in str(error), False)
+    testbase.assert_equal("secret-poll-body" in error.body, True)
+    testbase.assert_equal(error.status_code, 503)
+    testbase.assert_equal(retry_after_seconds(error), 7.0)
     return
 
 

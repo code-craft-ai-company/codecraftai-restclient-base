@@ -17,11 +17,16 @@ __credits__ = []
 
 from typing import Any, Dict, List, Optional, Union
 
+import json
+import logging
+
 from http import HTTPStatus
 
 import requests
 
 from requests import Response
+from unittest.mock import patch
+
 from urllib3.exceptions import MaxRetryError, NewConnectionError
 
 from ccai import testbase
@@ -30,10 +35,13 @@ from ccai.errors.exceptions import (
     HttpForbiddenError,
     HttpNotFoundError,
     HttpOtherCodeError,
+    HttpServiceUnavailableError,
+    HttpTooManyRequestsError,
     HttpUnAuthorizedError,
     HttpUnprocessableContentError,
     SemanticError,
 )
+from ccai.errors.raising import retry_after_seconds
 
 from ccai.restclient.base.aspectsrest import ActionPattern, AspectsRest
 from ccai.restclient.base.restclientbase import RestClientBase
@@ -212,7 +220,7 @@ def test_perform_call_reauthenticates_once_after_forbidden_send():
     return
 
 
-def test_perform_call_maps_404_to_not_found_with_body_in_message():
+def test_perform_call_maps_404_to_not_found_with_body_on_error_not_in_message():
     session = FakeSession([(404, {"message": "Not Found", "documentation_url": "https://docs.example.test"}, {})])
     client = _make_client(session)
 
@@ -225,8 +233,11 @@ def test_perform_call_maps_404_to_not_found_with_body_in_message():
     testbase.assert_equal(error is not None, True)
     message = str(error)
     testbase.assert_equal("code=404" in message, True)
-    testbase.assert_equal("Not Found" in message, True)
     testbase.assert_equal("https://api.example.test/repos/octo/missing" in message, True)
+    # D55: the body stays on error.body and out of the message.
+    testbase.assert_equal("documentation_url" in message, False)
+    testbase.assert_equal("docs.example.test" in message, False)
+    testbase.assert_equal(json.loads(error.body)["documentation_url"], "https://docs.example.test")
     return
 
 
@@ -248,8 +259,11 @@ def test_perform_call_maps_422_to_unprocessable_content_with_validation_body():
 
     testbase.assert_equal(error is not None, True)
     message = str(error)
-    testbase.assert_equal("Validation Failed" in message, True)
-    testbase.assert_equal("name already exists on this account" in message, True)
+    testbase.assert_equal("code=422" in message, True)
+    # D55: the validation body stays on error.body and out of the message.
+    testbase.assert_equal("Validation Failed" in message, False)
+    testbase.assert_equal("name already exists on this account" in message, False)
+    testbase.assert_equal(json.loads(error.body), validation_body)
     return
 
 
@@ -271,7 +285,9 @@ def test_perform_call_maps_403_rate_limit_to_forbidden():
         error = fberr
 
     testbase.assert_equal(error is not None, True)
-    testbase.assert_equal("API rate limit exceeded" in str(error), True)
+    # D55: the body stays on error.body and out of the message.
+    testbase.assert_equal("API rate limit exceeded" in str(error), False)
+    testbase.assert_equal("API rate limit exceeded" in error.body, True)
     testbase.assert_equal(client.auth_calls, 0)
     testbase.assert_equal(len(session.calls), 1)
     testbase.assert_equal(len(fresh.calls), 0)
@@ -610,6 +626,176 @@ def test_myt775_unexpected_2xx_status_raises_for_until_success():
         _perform(client, leaf="/items/1", exp_status=[200], aspects=aspects)
 
     testbase.assert_equal(len(session.calls), 1)
+    return
+
+
+# -------------------------------------------------------------------------
+# MYT-784: the error carries the response status, headers and body
+# -------------------------------------------------------------------------
+
+class _RecordingHandler(logging.Handler):
+    """
+        Log handler that keeps every formatted record.
+    """
+
+    def __init__(self):
+        super().__init__(level=logging.DEBUG)
+        self.lines: List[str] = []
+        return
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.lines.append(record.getMessage())
+        return
+
+
+def _recording_logger(name: str):
+    handler = _RecordingHandler()
+    logger = logging.getLogger(name)
+    logger.propagate = False
+    logger.setLevel(logging.DEBUG)
+    logger.handlers = [handler]
+    return logger, handler
+
+
+class _CountingRaw:
+    """
+        Stand-in for an unread streamed body (``Response.raw``) that counts how
+        often it was read to its end.
+    """
+
+    def __init__(self, content: bytes):
+        self._content = content
+        self._offset = 0
+        self.end_reads = 0
+        return
+
+    def read(self, amt: Optional[int] = None, **kwargs) -> bytes:
+        if self._offset >= len(self._content):
+            self.end_reads = self.end_reads + 1
+            return b""
+        if amt is None:
+            amt = len(self._content) - self._offset
+        chunk = self._content[self._offset:self._offset + amt]
+        self._offset = self._offset + len(chunk)
+        return chunk
+
+
+def test_myt784_unexpected_status_error_carries_status_headers_and_body():
+    rate_body = {"message": "You have exceeded a secondary rate limit"}
+    rate_headers = {"Retry-After": "30", "X-RateLimit-Remaining": "0"}
+    session = FakeSession([(429, rate_body, rate_headers)])
+    client = _make_client(session)
+
+    error: Optional[BaseException] = None
+    try:
+        _perform(client, leaf="/repos/octo/hello")
+    except HttpTooManyRequestsError as tmerr:
+        error = tmerr
+
+    testbase.assert_equal(error is not None, True)
+    testbase.assert_equal(error.status_code, 429)
+    testbase.assert_equal(error.headers["retry-after"], "30")
+    testbase.assert_equal(error.headers["X-RateLimit-Remaining"], "0")
+    testbase.assert_equal(json.loads(error.body), rate_body)
+    testbase.assert_equal(retry_after_seconds(error), 30.0)
+    # D31: exposing the data changes no retry policy; the call was sent once.
+    testbase.assert_equal(len(session.calls), 1)
+    return
+
+
+def test_myt784_unexpected_2xx_error_carries_the_response():
+    session = FakeSession([(202, {"queued": True}, {"Retry-After": "5"})])
+    client = _make_client(session)
+
+    error: Optional[BaseException] = None
+    try:
+        _perform(client, leaf="/items/1", exp_status=[200])
+    except HttpOtherCodeError as ocerr:
+        error = ocerr
+
+    testbase.assert_equal(error is not None, True)
+    testbase.assert_equal(error.status_code, 202)
+    testbase.assert_equal(json.loads(error.body), {"queued": True})
+    testbase.assert_equal("queued" in str(error), False)
+    testbase.assert_equal(retry_after_seconds(error), 5.0)
+    return
+
+
+def test_myt784_headers_and_body_stay_out_of_the_log_line():
+    header_token = "ghs_headertoken0123456789"
+    body_token = "ghp_bodytoken0123456789"
+    session = FakeSession([(401, {"message": "Bad credentials", "token": body_token},
+                            {"X-Echo-Authorization": "token " + header_token})])
+    client = _make_client(session)
+    logger, handler = _recording_logger("test_myt784_headers_and_body_stay_out_of_the_log_line")
+    aspects = AspectsRest(logger=logger, reauthenticate=False)
+
+    error: Optional[BaseException] = None
+    try:
+        _perform(client, leaf="/user", aspects=aspects)
+    except HttpUnAuthorizedError as uaerr:
+        error = uaerr
+
+    testbase.assert_equal(error is not None, True)
+    testbase.assert_equal(error.headers["X-Echo-Authorization"], "token " + header_token)
+    testbase.assert_equal(body_token in error.body, True)
+
+    log_text = "\n".join(handler.lines)
+    testbase.assert_equal("code=401" in log_text, True)
+    testbase.assert_equal("https://api.example.test/user" in log_text, True)
+    testbase.assert_equal(header_token in log_text, False)
+    testbase.assert_equal(body_token in log_text, False)
+    # Headers and body are never part of the message or repr (D55).
+    testbase.assert_equal(header_token in str(error), False)
+    testbase.assert_equal(header_token in repr(error), False)
+    testbase.assert_equal(body_token in str(error), False)
+    testbase.assert_equal(body_token in repr(error), False)
+    return
+
+
+def test_myt784_streamed_error_body_is_read_once():
+    raw = _CountingRaw(b'{"message": "Service Unavailable"}')
+    streamed = Response()
+    streamed.status_code = 503
+    streamed.reason = "Service Unavailable"
+    streamed.headers["Retry-After"] = "120"
+    streamed.headers["Content-Type"] = "application/json"
+    streamed.encoding = "utf-8"
+    streamed.raw = raw
+    session = FakeSession([streamed])
+    client = _make_client(session)
+
+    error: Optional[BaseException] = None
+    try:
+        client.perform_call(leaf="/runs/1/events", method="GET", params=None, body=None, exp_status=200,
+                            aspects=None, stream=True)
+    except HttpServiceUnavailableError as suerr:
+        error = suerr
+
+    testbase.assert_equal(error is not None, True)
+    testbase.assert_equal(error.body, '{"message": "Service Unavailable"}')
+    testbase.assert_equal(retry_after_seconds(error), 120.0)
+    testbase.assert_equal(raw.end_reads, 1)
+    return
+
+
+def test_d55_failed_authentication_keeps_the_body_out_of_the_message():
+    auth_session = FakeSession([(401, {"message": "Bad credentials", "hint": "secret-auth-body"}, {})])
+    client = RestClientBase(host=HOST, credential=_CredentialStub(), scheme="https")
+
+    error: Optional[BaseException] = None
+    with patch("ccai.restclient.base.restclientbase.Session", lambda: auth_session):
+        try:
+            client.authenticate()
+        except HttpForbiddenError as fberr:
+            error = fberr
+
+    testbase.assert_equal(error is not None, True)
+    testbase.assert_equal("STATUS: 401" in str(error), True)
+    testbase.assert_equal("secret-auth-body" in str(error), False)
+    testbase.assert_equal("secret-auth-body" in error.body, True)
+    testbase.assert_equal(error.status_code, 401)
+    testbase.assert_equal(len(auth_session.calls), 1)
     return
 
 
