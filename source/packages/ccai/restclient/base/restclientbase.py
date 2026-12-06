@@ -162,14 +162,17 @@ class RestClientBase:
         auth_timeouts = (self._aspects.connection_timeout, self._aspects.inactivity_timeout)
         resp: Response = session.post(url=auth_url, headers=headers, verify=self._verify_certificate, timeout=auth_timeouts)
         if resp.status_code != HTTPStatus.OK:
+            # The response body can hold tokens: it stays on the error's body attribute, not in the message (D55).
             errmsg_lines = [
                 f"Error attempting to authenticate on url={auth_url}.",
-                f"STATUS: {resp.status_code}",
-                "RESPONSE:",
-                resp.text
+                f"STATUS: {resp.status_code} {self._status_reason(resp)}".rstrip()
             ]
             errmsg = os.linesep.join(errmsg_lines)
-            raise HttpForbiddenError(errmsg)
+            auth_error = HttpForbiddenError(errmsg)
+            auth_error.status_code = resp.status_code
+            auth_error.headers = resp.headers
+            auth_error.body = resp.text
+            raise auth_error
 
         self._session = session
 
@@ -321,6 +324,14 @@ class RestClientBase:
         """
             Logs and raises the error for a response whose status is not one of the expected codes.
 
+            The raised error carries the response on ``status_code``, ``headers`` (the response
+            headers) and ``body`` (the response text), so a caller can read them, for example with
+            ``ccai.errors.raising.retry_after_seconds(error)``.  Whether and when to send again stays
+            the caller's decision (D31): nothing here waits or re-sends.
+
+            Headers and body can hold tokens: the log line and the error message carry only the status,
+            the reason phrase, the URL and the context (D55).  Read the body from ``error.body``.
+
             :param resp: The response with the unexpected status.
             :param call_url: The URL of the call.
             :param context_msg: Context message for error reporting.
@@ -330,15 +341,44 @@ class RestClientBase:
                      :class:`HttpOtherCodeError` (an unexpected status below 300 is never a success).
         """
         found_status = resp.status_code
-        resp_content = resp.content
 
-        errmsg = format_http_error_message(found_status, resp_content, call_url, context=context_msg)
+        # resp.text reads the body once; requests keeps it, so a stream is never read a second time.
+        resp_headers = resp.headers
+        resp_body = resp.text
+
+        # Neither the log line nor the error message carries the headers or the body (D55).
+        status_reason = self._status_reason(resp)
+        errmsg = format_http_error_message(found_status, status_reason, call_url, context=context_msg)
         logger.error(errmsg)
 
-        raise_for_http_status(found_status, resp_content, call_url, context=context_msg)
+        raise_for_http_status(found_status, status_reason, call_url, context=context_msg,
+                              headers=resp_headers, body=resp_body)
 
         # raise_for_http_status only raises for codes of 300 and above.
-        raise HttpOtherCodeError(errmsg)
+        other_error = HttpOtherCodeError(errmsg)
+        other_error.status_code = found_status
+        other_error.headers = resp_headers
+        other_error.body = resp_body
+        raise other_error
+
+
+    def _status_reason(self, resp: Response) -> str:
+        """
+            Returns the reason phrase for the status of a response, for log lines that must not carry
+            the response headers or body.
+
+            :param resp: The response.
+
+            :returns: The reason phrase the server sent, else the standard phrase for the status code,
+                      else an empty string.
+        """
+        rtnval = resp.reason or ""
+        if not rtnval:
+            try:
+                rtnval = HTTPStatus(resp.status_code).phrase
+            except ValueError:
+                rtnval = ""
+        return rtnval
 
 
     def _send_call(self, session: Session, *, method: str, call_url: str, params: Union[Dict[str, str], None],

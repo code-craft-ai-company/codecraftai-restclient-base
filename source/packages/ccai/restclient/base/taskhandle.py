@@ -18,6 +18,8 @@ from typing import TYPE_CHECKING, Callable, Optional
 import os
 import time
 
+from http import HTTPStatus
+
 from ccai.errors.exceptions import HttpOtherCodeError, SemanticError
 from ccai.errors.raising import format_http_error_message, raise_for_http_status
 
@@ -256,10 +258,25 @@ class TaskHandle(_ITaskHandleBase):
         # read its body through the state extractor.
         status_code = response.status_code
         if status_code < 200 or status_code >= 300:
+            # The message carries the status, reason, URL and context only; the headers and body
+            # can hold tokens and stay on the error's headers/body attributes (D55).
             context = "TaskHandle status poll for task {0!r}".format(self._task_id)
-            errmsg = format_http_error_message(status_code, response.content, self._status_url, context=context)
-            raise_for_http_status(status_code, response.content, self._status_url, context=context)
-            raise HttpOtherCodeError(errmsg)
+            status_reason = getattr(response, "reason", None) or ""
+            if not status_reason:
+                try:
+                    status_reason = HTTPStatus(status_code).phrase
+                except ValueError:
+                    status_reason = ""
+            resp_headers = response.headers
+            resp_body = response.text
+            errmsg = format_http_error_message(status_code, status_reason, self._status_url, context=context)
+            raise_for_http_status(status_code, status_reason, self._status_url, context=context,
+                                  headers=resp_headers, body=resp_body)
+            other_error = HttpOtherCodeError(errmsg)
+            other_error.status_code = status_code
+            other_error.headers = resp_headers
+            other_error.body = resp_body
+            raise other_error
 
         rtnval = response.json()
         return rtnval
